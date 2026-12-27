@@ -147,7 +147,7 @@ For lower-level rendering, the `ApplyDrawChunk`, `ApplyColorChunk`, `ApplyFLICop
 
 ### Limitations
 
-- Only the classic FLI (0xAF11) and FLC (0xAF12) types are accepted. The EGI extensions (0xAF30, 0xAF31, 0xAF44) are rejected.
+- Only the classic FLI (0xAF11) and FLC (0xAF12) types are accepted. The DTA and EGI types (0xAF30, 0xAF31, 0xAF44) are rejected.
 - Only 8-bit paletted content is supported. Files with another color depth are rejected.
 - `RenderGIF` ignores the per-frame delay override in FLC frames and uses the header speed for every frame.
 
@@ -156,7 +156,7 @@ For lower-level rendering, the `ApplyDrawChunk`, `ApplyColorChunk`, `ApplyFLICop
 - `flic.go`: the parser. `NewDecoder`, `Decode`, the `Chunk` types, and the byte-run, delta (FLI/FLC), and palette decoders.
 - `render.go`: `RenderGIF`, `Decoder.Frames`, the `Apply*` functions, and `RenderPostageStamp`.
 - `cmd/flic2gif/`: the command-line converter.
-- `FORMAT.md`: notes on parts of the format that are poorly documented elsewhere.
+- `FORMAT.md`: description of the file format, including the parts this package doesn't decode.
 - `testdata/`: real FLIC files used by the tests, and `golden.json` with the expected output for each.
 
 ## Testing
