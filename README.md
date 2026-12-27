@@ -152,6 +152,7 @@ For lower-level rendering, the `ApplyDrawChunk`, `ApplyColorChunk`, `ApplyFLICop
 - `flic.go`: the parser. `NewDecoder`, `Decode`, the `Chunk` types, and the byte-run, delta (FLI/FLC), and palette decoders.
 - `render.go`: `RenderGIF`, `Decoder.Frames`, the `Apply*` functions, and `RenderPostageStamp`.
 - `cmd/flic2gif/`: the command-line converter.
+- `FORMAT.md`: notes on parts of the format that are poorly documented elsewhere.
 - `testdata/`: real FLIC files used by the tests, and `golden.json` with the expected output for each.
 
 ## Testing
