@@ -118,6 +118,27 @@ g, err := flic.RenderGIF(f, &flic.Options{MaxPixels: 100 << 20})
 
 A FLIC ends with a ring frame that brings the animation back to its first frame. A GIF loops on its own, so `RenderGIF` leaves the ring frame out, but only when the file has one more frame than the header says and that frame matches the first one. GIF delays are in centiseconds, so the delays can differ by one between frames to keep the overall speed right. DTA image chunks can't be rendered, so frames that use them are missing content and the result comes with an error wrapping `flic.ErrUnsupportedChunk`. Other unknown chunks are ignored; use `Decode` or `Chunks` to see them.
 
+### Rendering frame by frame
+
+`Decoder.Frames` renders one frame at a time without keeping the earlier ones in memory. Use it to write PNGs or video, or to get only the first frame:
+
+```go
+d, err := flic.NewDecoder(f, nil)
+if err != nil {
+    return err
+}
+for im, err := range d.Frames() {
+    if err != nil {
+        log.Print(err)
+    }
+    if im != nil {
+        showFrame(im, d.Header.FrameDelay())
+    }
+}
+```
+
+The image is reused, so copy its pixels and palette to keep it past the iteration. A damaged frame comes with its error, and an error that doesn't belong to a frame comes with a nil image. The ring frame is included. `Options.MaxPixels` doesn't apply; check `Header.Width` and `Header.Height` before rendering untrusted input.
+
 For lower-level rendering, the `ApplyDrawChunk`, `ApplyColorChunk`, `ApplyFLICopyChunk`, `ApplyBlackChunk`, and `ApplyDrawOps` helpers apply chunks to an `*image.Paletted`, and `RenderPostageStamp` renders a postage-stamp thumbnail using `PostageStampPalette()`. A stamp can hold a color table (`*PostageStampTableChunk`) to apply to the first frame instead of an image. `RenderPostageStamp` returns an error for those.
 
 ### Limitations
@@ -129,7 +150,7 @@ For lower-level rendering, the `ApplyDrawChunk`, `ApplyColorChunk`, `ApplyFLICop
 ## Layout
 
 - `flic.go`: the parser. `NewDecoder`, `Decode`, the `Chunk` types, and the byte-run, delta (FLI/FLC), and palette decoders.
-- `render.go`: `RenderGIF`, the `Apply*` functions, and `RenderPostageStamp`.
+- `render.go`: `RenderGIF`, `Decoder.Frames`, the `Apply*` functions, and `RenderPostageStamp`.
 - `cmd/flic2gif/`: the command-line converter.
 - `testdata/`: real FLIC files used by the tests, and `golden.json` with the expected output for each.
 

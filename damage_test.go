@@ -162,3 +162,27 @@ func TestCorruptDelta(t *testing.T) {
 		})
 	}
 }
+
+// TestFramesErrors verifies which errors Frames yields with an image, and that it
+// continues after an error.
+func TestFramesErrors(t *testing.T) {
+	data := flcFile(t, Header{}, frame(fill(1)), frameN(2, fill(2)), frame(fill(3)), []byte{1, 2})
+	d, err := NewDecoder(bytes.NewReader(data), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []struct{ image, err bool }{{true, false}, {true, true}, {true, false}, {false, true}}
+	var i int
+	for im, err := range d.Frames() {
+		if i >= len(want) {
+			t.Fatalf("expected %d iterations", len(want))
+		}
+		if (im != nil) != want[i].image || (err != nil) != want[i].err {
+			t.Errorf("iteration %d: want image %v and error %v, got image %v and error %v", i, want[i].image, want[i].err, im != nil, err)
+		}
+		i++
+	}
+	if i != len(want) {
+		t.Errorf("expected %d iterations, got %d", len(want), i)
+	}
+}

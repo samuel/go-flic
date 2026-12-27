@@ -902,3 +902,37 @@ func TestGIFDelay(t *testing.T) {
 		t.Errorf("want %v, got %v", want, got)
 	}
 }
+
+// TestFramesResume verifies that ranging over Frames again continues with the next
+// frame drawn on the previous ones.
+func TestFramesResume(t *testing.T) {
+	data := flcFile(t, Header{},
+		frame(fill(1)),
+		frame(chunk(ChunkDeltaFLI, 0, 0, 1, 0, 1, 0, 1, 5)),
+		frame(chunk(ChunkDeltaFLI, 1, 0, 1, 0, 1, 0, 1, 6)),
+	)
+	d, err := NewDecoder(bytes.NewReader(data), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]byte{{1, 1, 1, 1}, {5, 1, 1, 1}, {5, 1, 6, 1}}
+	for i := range want {
+		var n int
+		for im, err := range d.Frames() {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(im.Pix, want[i]) {
+				t.Errorf("frame %d: want %v, got %v", i, want[i], im.Pix)
+			}
+			n++
+			break
+		}
+		if n != 1 {
+			t.Fatalf("frame %d: not yielded", i)
+		}
+	}
+	for im, err := range d.Frames() {
+		t.Errorf("unexpected frame %v and error %v at the end of the file", im, err)
+	}
+}

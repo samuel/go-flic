@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/gif"
 	"io"
+	"iter"
 	"math"
 	"slices"
 	"time"
@@ -18,8 +19,8 @@ var (
 	// ErrPixelLimit is wrapped by the error RenderGIF returns when the frames
 	// would exceed Options.MaxPixels.
 	ErrPixelLimit = errors.New("flic: pixel limit exceeded")
-	// ErrUnsupportedChunk is wrapped by the error RenderGIF returns when it had to
-	// leave out image chunks of a type it can't render.
+	// ErrUnsupportedChunk is wrapped by the error for image chunks that were
+	// left out because their type can't be rendered.
 	ErrUnsupportedChunk = errors.New("flic: unsupported image chunk")
 )
 
@@ -44,9 +45,6 @@ func RenderGIF(r io.Reader, opts *Options) (*gif.GIF, error) {
 		maxPixels = int64(opts.MaxPixels)
 	}
 	framePixels := int64(d.Header.Width) * int64(d.Header.Height)
-	if framePixels > math.MaxInt {
-		return nil, fmt.Errorf("flic: a %dx%d frame is too large for this platform", d.Header.Width, d.Header.Height)
-	}
 	if maxPixels > 0 && framePixels > maxPixels {
 		return nil, fmt.Errorf("%w: a %dx%d frame is more than %d pixels",
 			ErrPixelLimit, d.Header.Width, d.Header.Height, maxPixels)
@@ -57,53 +55,23 @@ func RenderGIF(r io.Reader, opts *Options) (*gif.GIF, error) {
 	}
 
 	var errs []error
-	unsupported := make(map[ChunkType]bool)
-	pal := make([]color.Color, 256)
-	for i := range pal {
-		pal[i] = color.NRGBA{A: 255}
-	}
-	im := image.NewPaletted(image.Rect(0, 0, int(d.Header.Width), int(d.Header.Height)), pal)
-loop:
-	for c, err := range d.Chunks() {
+	for im, err := range d.Frames() {
 		if err != nil {
 			errs = append(errs, err)
-			if c == nil {
-				break
-			}
 		}
-		switch c := c.(type) {
-		case *FrameChunk:
-			if maxPixels > 0 && int64(len(g.Image)+1)*framePixels > maxPixels {
-				errs = append(errs, fmt.Errorf("%w: frame %d would bring the total over %d pixels",
-					ErrPixelLimit, len(g.Image)+1, maxPixels))
-				break loop
-			}
-			for _, sc := range c.Chunks {
-				switch sc := sc.(type) {
-				case *ColorChunk:
-					ApplyColorChunk(im, sc)
-				case *DrawChunk:
-					ApplyDrawChunk(im, sc)
-				case *FLICopyChunk:
-					ApplyFLICopyChunk(im, sc)
-				case *BlackChunk:
-					ApplyBlackChunk(im)
-				case *UnknownChunk:
-					switch sc.Type {
-					case ChunkDTAByteRun, ChunkDTACopy, ChunkDTADelta:
-						if !unsupported[sc.Type] {
-							unsupported[sc.Type] = true
-							errs = append(errs, fmt.Errorf("%w: %v, first in frame %d", ErrUnsupportedChunk, sc.Type, len(g.Image)+1))
-						}
-					}
-				}
-			}
-			im2 := image.NewPaletted(im.Bounds(), append([]color.Color(nil), im.Palette...))
-			copy(im2.Pix, im.Pix)
-			g.Image = append(g.Image, im2)
-			// The per-frame delay override is ignored because it doesn't look reliable.
-			g.Delay = append(g.Delay, gifDelay(d.Header.FrameDelay(), len(g.Delay)))
+		if im == nil {
+			continue
 		}
+		if maxPixels > 0 && int64(len(g.Image)+1)*framePixels > maxPixels {
+			errs = append(errs, fmt.Errorf("%w: frame %d would bring the total over %d pixels",
+				ErrPixelLimit, len(g.Image)+1, maxPixels))
+			break
+		}
+		im2 := *im
+		im2.Pix = slices.Clone(im.Pix)
+		im2.Palette = slices.Clone(im.Palette)
+		g.Image = append(g.Image, &im2)
+		g.Delay = append(g.Delay, gifDelay(d.Header.FrameDelay(), len(g.Delay)))
 	}
 	dropRingFrame(g, int(d.Header.Frames))
 	if len(errs) != 0 {
@@ -116,6 +84,81 @@ loop:
 		return nil, ErrNoFrames
 	}
 	return g, nil
+}
+
+// Frames returns an iterator that renders the remaining frames one at a time. Each
+// is shown for Header.FrameDelay. The per-frame delay override is ignored because
+// it doesn't look reliable.
+//
+// The image is reused, so it's only valid until the next iteration and must not be
+// changed. Copy its pixels and palette to keep it.
+//
+// A frame with damage is yielded along with its error. An error that doesn't belong
+// to a frame comes with a nil image. In both cases iteration continues if the
+// decoder can read on, and otherwise ends by itself. Image chunks that can't be
+// rendered are left out and reported once per type with an error wrapping
+// ErrUnsupportedChunk.
+//
+// A file usually ends with a ring frame, which repeats the first frame to make a
+// loop. It's yielded like any other frame. Options.MaxPixels is ignored.
+//
+// Ranging over Frames again resumes with the next frame. Frames read through Chunks
+// or ReadChunk are not applied to the image, so don't mix them with Frames.
+func (d *Decoder) Frames() iter.Seq2[*image.Paletted, error] {
+	return func(yield func(*image.Paletted, error) bool) {
+		if d.canvas == nil {
+			width, height := int(d.Header.Width), int(d.Header.Height)
+			if int64(width)*int64(height) > math.MaxInt {
+				yield(nil, fmt.Errorf("flic: a %dx%d frame is too large for this platform", width, height))
+				return
+			}
+			pal := make(color.Palette, 256)
+			for i := range pal {
+				pal[i] = color.NRGBA{A: 255}
+			}
+			d.canvas = image.NewPaletted(image.Rect(0, 0, width, height), pal)
+			d.unsupported = make(map[ChunkType]bool)
+		}
+		for c, err := range d.Chunks() {
+			fc, ok := c.(*FrameChunk)
+			if !ok {
+				if err != nil && !yield(nil, err) {
+					return
+				}
+				continue
+			}
+			if !yield(d.canvas, errors.Join(err, d.applyFrame(fc))) {
+				return
+			}
+		}
+	}
+}
+
+// applyFrame draws a frame on the canvas. It returns an error for image chunks of
+// unsupported types that haven't been reported yet.
+func (d *Decoder) applyFrame(c *FrameChunk) error {
+	var errs []error
+	for _, sc := range c.Chunks {
+		switch sc := sc.(type) {
+		case *ColorChunk:
+			ApplyColorChunk(d.canvas, sc)
+		case *DrawChunk:
+			ApplyDrawChunk(d.canvas, sc)
+		case *FLICopyChunk:
+			ApplyFLICopyChunk(d.canvas, sc)
+		case *BlackChunk:
+			ApplyBlackChunk(d.canvas)
+		case *UnknownChunk:
+			switch sc.Type {
+			case ChunkDTAByteRun, ChunkDTACopy, ChunkDTADelta:
+				if !d.unsupported[sc.Type] {
+					d.unsupported[sc.Type] = true
+					errs = append(errs, fmt.Errorf("%w: %v", ErrUnsupportedChunk, sc.Type))
+				}
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // gifDelay returns the delay of frame i in centiseconds, given the exact delay

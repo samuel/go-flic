@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"image"
 	"image/color"
 	"io"
 	"iter"
@@ -217,6 +218,10 @@ type Decoder struct {
 	cr     *countingReader
 	r      *bufio.Reader
 	resync bool
+
+	// State for Frames.
+	canvas      *image.Paletted
+	unsupported map[ChunkType]bool // Types already reported
 }
 
 // NewDecoder reads the file header from r and returns a decoder for the chunks
