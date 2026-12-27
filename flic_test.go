@@ -2,7 +2,6 @@ package flic
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"flag"
 	"image"
@@ -259,10 +258,9 @@ func TestColorChunkScaling(t *testing.T) {
 		{"Color256", ChunkColor256, color.NRGBA{R: 63, G: 0, B: 32, A: 255}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d := &Decoder{buf: make([]byte, 1024)}
 			// One update: skip 0, copy 1 color (63, 0, 32).
 			data := []byte{0x01, 0x00, 0x00, 0x01, 63, 0, 32}
-			c, err := d.readColorChunk(bytes.NewReader(data), tc.typ)
+			c, err := decodeColorData(data, tc.typ)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -395,29 +393,15 @@ func TestChunkTypeString(t *testing.T) {
 // TestOddChunkSizes verifies that chunks with odd sizes are not followed by a
 // pad byte, for both top-level frames and the subchunks inside them.
 func TestOddChunkSizes(t *testing.T) {
-	var buf bytes.Buffer
-	write := func(v any) {
-		if err := binary.Write(&buf, binary.LittleEndian, v); err != nil {
-			t.Fatal(err)
-		}
+	color256 := func(skip, r, g, b byte) []byte {
+		return chunk(ChunkColor256, 1, 0, skip, 1, r, g, b)
 	}
-	// A Color256 chunk with one update of one color: 6 byte header plus 7 byte body.
-	color256 := func(skip, r, g, b byte) {
-		write(chunkHeader{Size: 13, Type: ChunkColor256})
-		write([]byte{1, 0, skip, 1, r, g, b})
-	}
-	frame := func(size uint32, subChunks uint16) {
-		write(chunkHeader{Size: size, Type: ChunkFrame})
-		write(FrameChunkHeader{SubChunks: subChunks})
-	}
-	frame(16+13+13, 2)
-	color256(0, 1, 2, 3)
-	color256(1, 4, 5, 6)
-	frame(16+13, 1) // odd-sized frame
-	color256(2, 7, 8, 9)
-	frame(16, 0)
-
-	d, err := NewDecoder(withHeader(t, buf.Bytes()), nil)
+	data := flcFile(t, Header{},
+		frame(color256(0, 1, 2, 3), color256(1, 4, 5, 6)),
+		frame(color256(2, 7, 8, 9)), // odd-sized frame
+		frame(),
+	)
+	d, err := NewDecoder(bytes.NewReader(data), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,50 +439,27 @@ func TestOddChunkSizes(t *testing.T) {
 	}
 }
 
-// withHeader returns an FLC file with a 1x1 header followed by body.
-func withHeader(t *testing.T, body []byte) io.Reader {
-	t.Helper()
-	var buf bytes.Buffer
-	h := &Header{Size: uint32(headerSize + len(body)), Type: FileTypeFLC, Width: 1, Height: 1}
-	if err := binary.Write(&buf, binary.LittleEndian, h); err != nil {
-		t.Fatal(err)
-	}
-	if buf.Len() != headerSize {
-		t.Fatalf("header is %d bytes, expected %d", buf.Len(), headerSize)
-	}
-	buf.Write(body)
-	return &buf
-}
-
 // TestResync verifies that junk between frames is reported as an error by
 // default, and is skipped and reported as a *SkippedDataError with Resync.
 func TestResync(t *testing.T) {
-	var body bytes.Buffer
-	write := func(v any) {
-		if err := binary.Write(&body, binary.LittleEndian, v); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(chunkHeader{Size: 16, Type: ChunkFrame})
-	write(FrameChunkHeader{})
-	junkStart := int64(headerSize + body.Len())
-	// Reads as a chunk of unknown type running far past the end of the file.
-	write(chunkHeader{Size: 1 << 20, Type: 0x1234})
-	// Frame and segment table headers that must not be taken as resync points:
-	// the frame's reserved field is not zero, and a segment table is never
-	// accepted.
-	write(chunkHeader{Size: 16, Type: ChunkFrame})
-	write(FrameChunkHeader{Reserved: 1})
-	write(chunkHeader{Size: 1 << 20, Type: ChunkSegmentTable})
-	write([]byte{1, 2, 3})
-	junkLen := int64(headerSize+body.Len()) - junkStart
-	write(chunkHeader{Size: 16 + 13, Type: ChunkFrame})
-	write(FrameChunkHeader{SubChunks: 1})
-	write(chunkHeader{Size: 13, Type: ChunkColor256})
-	write([]byte{1, 0, 0, 1, 7, 8, 9})
+	first := frame()
+	reserved := frame()
+	reserved[chunkHeaderSize+4] = 1
+	junk := bytes.Join([][]byte{
+		// Reads as a chunk of unknown type running far past the end of the file.
+		setSize(chunk(0x1234), 1<<20),
+		// Frame and segment table headers that must not be taken as resync points:
+		// the frame's reserved field is not zero, and a segment table is never
+		// accepted.
+		reserved,
+		setSize(chunk(ChunkSegmentTable), 1<<20),
+		{1, 2, 3},
+	}, nil)
+	junkStart, junkLen := int64(headerSize+len(first)), int64(len(junk))
+	data := flcFile(t, Header{}, first, junk, frame(chunk(ChunkColor256, 1, 0, 0, 1, 7, 8, 9)))
 
 	t.Run("Default", func(t *testing.T) {
-		f, err := Decode(withHeader(t, body.Bytes()), nil)
+		f, err := Decode(bytes.NewReader(data), nil)
 		if !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Errorf("expected io.ErrUnexpectedEOF, got %v", err)
 		}
@@ -507,7 +468,7 @@ func TestResync(t *testing.T) {
 		}
 	})
 	t.Run("Resync", func(t *testing.T) {
-		f, err := Decode(withHeader(t, body.Bytes()), &Options{Resync: true})
+		f, err := Decode(bytes.NewReader(data), &Options{Resync: true})
 		var skipped *SkippedDataError
 		if !errors.As(err, &skipped) {
 			t.Fatalf("expected *SkippedDataError, got %v", err)
@@ -742,8 +703,7 @@ func TestColorChunkErrors(t *testing.T) {
 		{"TooManyUpdates", []byte{0x01, 0x01}},     // 257 updates
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d := &Decoder{buf: make([]byte, 1024)}
-			if _, err := d.readColorChunk(bytes.NewReader(tc.data), ChunkColor256); err == nil {
+			if _, err := decodeColorData(tc.data, ChunkColor256); err == nil {
 				t.Error("expected an error")
 			}
 		})
@@ -768,7 +728,7 @@ func TestFrameDelay(t *testing.T) {
 }
 
 func TestRenderGIFNoFrames(t *testing.T) {
-	g, err := RenderGIF(withHeader(t, nil), nil)
+	g, err := RenderGIF(bytes.NewReader(flcFile(t, Header{})), nil)
 	if !errors.Is(err, ErrNoFrames) {
 		t.Errorf("expected ErrNoFrames, got %v", err)
 	}
@@ -815,23 +775,13 @@ func TestRenderGIFMaxPixels(t *testing.T) {
 	}
 }
 
-// TestPostageStampTruncatedUnknown verifies that an unknown postage stamp
-// subchunk claiming a huge size is reported as truncated.
-func TestPostageStampTruncatedUnknown(t *testing.T) {
-	var body bytes.Buffer
-	write := func(v any) {
-		if err := binary.Write(&body, binary.LittleEndian, v); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(chunkHeader{Size: 16 + 18, Type: ChunkFrame})
-	write(FrameChunkHeader{SubChunks: 1})
-	write(chunkHeader{Size: 18, Type: ChunkPostageStamp})
-	write([3]uint16{1, 1, 0}) // height, width, xlate
-	write(chunkHeader{Size: 0xfffffff0, Type: 0x99})
-
-	_, err := Decode(withHeader(t, body.Bytes()), nil)
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Errorf("expected io.ErrUnexpectedEOF, got %v", err)
+// TestPostageStampUnknownOverrun verifies that an unknown postage stamp subchunk
+// claiming a huge size is reported as damage and not as file truncation.
+func TestPostageStampUnknownOverrun(t *testing.T) {
+	stamp := append([]byte{1, 0, 1, 0, 0, 0}, setSize(chunk(0x99), 0xfffffff0)...)
+	data := flcFile(t, Header{}, frame(chunk(ChunkPostageStamp, stamp...)))
+	_, err := Decode(bytes.NewReader(data), nil)
+	if err == nil || errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("expected an error other than io.ErrUnexpectedEOF, got %v", err)
 	}
 }

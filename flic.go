@@ -209,7 +209,6 @@ type Decoder struct {
 	Header *Header
 	cr     *countingReader
 	r      *bufio.Reader
-	buf    []byte
 	resync bool
 }
 
@@ -219,7 +218,6 @@ func NewDecoder(r io.Reader, opts *Options) (*Decoder, error) {
 	cr := &countingReader{r: r}
 	d := &Decoder{
 		Header: &Header{},
-		buf:    make([]byte, 1024),
 		cr:     cr,
 		r:      bufio.NewReader(cr),
 	}
@@ -393,7 +391,8 @@ func (c *DrawChunk) SubChunks() []Chunk {
 	return nil
 }
 
-// FLICopyChunk holds an uncompressed image, stored row by row.
+// FLICopyChunk holds an uncompressed image, stored row by row. Bitmap is shorter
+// than Width*Height if the chunk was cut short.
 type FLICopyChunk struct {
 	Width, Height int
 	Bitmap        []byte
@@ -438,10 +437,6 @@ func (c *PostageStampChunk) SubChunks() []Chunk {
 	return []Chunk{c.Chunk}
 }
 
-// errEOF marks a clean end of file between top-level chunks, as opposed to an
-// EOF inside a chunk.
-var errEOF = errors.New("EOF")
-
 // ReadChunk reads the next top-level chunk. It returns io.EOF at the end of the
 // file. A partially decoded chunk is returned along with its error.
 func (d *Decoder) ReadChunk() (Chunk, error) {
@@ -453,25 +448,23 @@ func (d *Decoder) ReadChunk() (Chunk, error) {
 			skipErr = &SkippedDataError{Offset: start, Length: n}
 		}
 		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				return nil, errors.Join(skipErr, fmt.Errorf("flic: chunk at offset %d: %w", d.offset(), err))
+			}
 			if skipErr != nil {
 				return nil, skipErr
 			}
-			if errors.Is(err, io.EOF) {
-				return nil, io.EOF
-			}
-			return nil, fmt.Errorf("flic: chunk at offset %d: %w", d.offset(), err)
+			return nil, io.EOF
 		}
 	}
 	start := d.offset()
-	c, err := d.readChunk(d.r, true)
-	if errors.Is(err, errEOF) {
-		if skipErr != nil {
-			return nil, skipErr
-		}
+	ch, r, err := startReadingChunk(d.r)
+	if errors.Is(err, io.EOF) {
 		return nil, io.EOF
 	}
-	if errors.Is(err, io.EOF) {
-		err = io.ErrUnexpectedEOF
+	var c Chunk
+	if err == nil {
+		c, err = d.readTopChunk(ch, r)
 	}
 	if err != nil {
 		err = fmt.Errorf("flic: chunk at offset %d: %w", start, err)
@@ -507,9 +500,15 @@ func (d *Decoder) skipInvalid() (int64, error) {
 	}
 }
 
+const (
+	chunkHeaderSize = 6
+	// frameHeaderSize is the size of a chunk header and a FrameChunkHeader.
+	frameHeaderSize = chunkHeaderSize + 10
+)
+
 // frameProbeSize is enough to check a frame chunk header and the header of its
 // first subchunk.
-const frameProbeSize = 6 + 10 + 6
+const frameProbeSize = frameHeaderSize + chunkHeaderSize
 
 // headerSize is the size of the file header, where the first chunk starts.
 const headerSize = 128
@@ -577,50 +576,58 @@ func (d *Decoder) Chunks() iter.Seq2[Chunk, error] {
 	}
 }
 
-func (d *Decoder) readChunk(r io.Reader, top bool) (Chunk, error) {
-	ch, r, err := startReadingChunk(r)
-	if err != nil {
-		if top && errors.Is(err, io.EOF) {
-			return nil, errEOF
-		}
-		return nil, err
+// readTopChunk reads the rest of a top-level chunk from r.
+func (d *Decoder) readTopChunk(ch chunkHeader, r *io.LimitedReader) (Chunk, error) {
+	var c Chunk
+	var err error
+	if ch.Type == ChunkFrame {
+		c, err = chunkOrNil(d.readFrameChunk(ch, r))
+	} else {
+		c, err = d.readDataChunk(ch, r)
 	}
-	defer func() {
-		// Make sure to consume the entire chunk even if the parser doesn't.
-		_, _ = io.Copy(io.Discard, r)
-	}()
+	// Go to the end of the chunk even if the parser didn't.
+	if _, drainErr := io.Copy(io.Discard, r); drainErr != nil {
+		return c, errors.Join(err, fmt.Errorf("failed to read %v chunk: %w", ch.Type, drainErr))
+	}
+	if r.N > 0 {
+		err = errors.Join(err, fmt.Errorf("%v chunk of size %d is truncated: %w", ch.Type, ch.Size, io.ErrUnexpectedEOF))
+	}
+	return c, err
+}
+
+// readDataChunk reads and decodes a chunk that isn't a frame. If r ends early, it
+// decodes what there is and leaves r.N above zero for the caller to report.
+func (d *Decoder) readDataChunk(ch chunkHeader, r *io.LimitedReader) (Chunk, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %v chunk: %w", ch.Type, err)
+	}
+	width, height := int(d.Header.Width), int(d.Header.Height)
 	switch ch.Type {
 	case ChunkPrefix:
-		return chunkOrNil(d.readPrefixChunk(r))
-	case ChunkFrame:
-		return chunkOrNil(d.readFrameChunk(r))
+		return &PrefixChunk{Data: data}, nil
 	case ChunkColor64, ChunkColor256:
-		return chunkOrNil(d.readColorChunk(r, ch.Type))
+		return chunkOrNil(decodeColorData(data, ch.Type))
 	case ChunkByteRun:
-		return chunkOrNil(readByteRunChunk(r, int(d.Header.Width), int(d.Header.Height)))
+		ops, err := decodeByteRunData(data, width, height)
+		return &DrawChunk{Type: ch.Type, Ops: ops}, err
 	case ChunkDeltaFLI:
-		return chunkOrNil(readDeltaFLIChunk(r, int(d.Header.Width), int(d.Header.Height)))
+		ops, err := decodeDeltaFLI(data, width, height)
+		return &DrawChunk{Type: ch.Type, Ops: ops}, err
 	case ChunkDeltaFLC:
-		return chunkOrNil(readDeltaFLCChunk(r, int(d.Header.Width), int(d.Header.Height)))
+		ops, err := decodeDeltaFLC(data, width, height)
+		return &DrawChunk{Type: ch.Type, Ops: ops}, err
 	case ChunkBlack:
 		return &BlackChunk{}, nil
 	case ChunkFLICopy:
-		return chunkOrNil(readFLICopyChunk(r, int(d.Header.Width), int(d.Header.Height)))
+		return decodeFLICopyData(data, width, height)
 	case ChunkPostageStamp:
-		return chunkOrNil(d.readPostageStampChunk(r))
+		return chunkOrNil(decodePostageStampData(data))
 	}
-	expectedSize := int(ch.Size) - 6
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read unknown chunk %v: %w", ch.Type, err)
+	if r.N > 0 {
+		return nil, nil
 	}
-	if len(data) < expectedSize {
-		return nil, fmt.Errorf("chunk %v of size %d is truncated: %w", ch.Type, ch.Size, io.ErrUnexpectedEOF)
-	}
-	return &UnknownChunk{
-		Type: ch.Type,
-		Data: data,
-	}, nil
+	return &UnknownChunk{Type: ch.Type, Data: data}, nil
 }
 
 // chunkOrNil converts a nil chunk pointer to a nil Chunk interface so that
@@ -636,62 +643,62 @@ func chunkOrNil[T interface {
 	return c, err
 }
 
-func startReadingChunk(r io.Reader) (chunkHeader, io.Reader, error) {
+// startReadingChunk reads a chunk header and returns a reader for the rest of the
+// chunk. The error wraps io.EOF only if r is already at its end.
+func startReadingChunk(r io.Reader) (chunkHeader, *io.LimitedReader, error) {
 	var ch chunkHeader
 	if err := binary.Read(r, binary.LittleEndian, &ch); err != nil {
 		return ch, nil, fmt.Errorf("failed to read chunk header: %w", err)
 	}
-	if ch.Size < 6 {
-		return ch, nil, fmt.Errorf("chunk size invalid, expected >= 6 got %d", ch.Size)
+	if ch.Size < chunkHeaderSize {
+		return ch, nil, fmt.Errorf("chunk size invalid, expected >= %d got %d", chunkHeaderSize, ch.Size)
 	}
-	size := int(ch.Size) - 6
-	return ch, io.LimitReader(r, int64(size)), nil
+	return ch, &io.LimitedReader{R: r, N: int64(ch.Size) - chunkHeaderSize}, nil
 }
 
-func (d *Decoder) readColorChunk(r io.Reader, typ ChunkType) (*ColorChunk, error) {
-	var nUpdates uint16
-	if err := binary.Read(r, binary.LittleEndian, &nUpdates); err != nil {
-		return nil, fmt.Errorf("failed to read header: %w", err)
+// decodeColorData returns the updates before the first bad one along with any error.
+func decodeColorData(data []byte, typ ChunkType) (*ColorChunk, error) {
+	if len(data) < 2 {
+		return nil, fmt.Errorf("%v chunk premature end", typ)
 	}
+	nUpdates := int(binary.LittleEndian.Uint16(data))
+	data = data[2:]
 	// A single update can cover the whole palette, so more than 256 means the data is bad.
 	if nUpdates > 256 {
 		return nil, fmt.Errorf("too many palette updates (%d) in %v chunk", nUpdates, typ)
 	}
-	c := &ColorChunk{
-		HighColor: typ == ChunkColor256,
-		Updates:   make([]PaletteUpdate, 0, nUpdates),
-	}
-	lowColor := typ == ChunkColor64
+	c := &ColorChunk{HighColor: typ == ChunkColor256}
 	colorOffset := 0
 	for range nUpdates {
-		if _, err := io.ReadFull(r, d.buf[:2]); err != nil {
-			return nil, err
+		if len(data) < 2 {
+			return c, fmt.Errorf("%v chunk premature end", typ)
 		}
-		skipCount, copyCount := d.buf[0], d.buf[1]
-		cc := int(copyCount)
+		skipCount, cc := int(data[0]), int(data[1])
+		data = data[2:]
 		if cc == 0 {
 			cc = 256
 		}
-		colorOffset += int(skipCount)
+		colorOffset += skipCount
 		if m := colorOffset + cc; m > 256 {
-			return nil, fmt.Errorf("%v chunk overruns 256 color palette to %d", typ, m)
+			return c, fmt.Errorf("%v chunk overruns 256 color palette to %d", typ, m)
 		}
-		if _, err := io.ReadFull(r, d.buf[:3*cc]); err != nil {
-			return nil, err
+		if len(data) < 3*cc {
+			return c, fmt.Errorf("%v chunk premature end", typ)
 		}
 		colors := make([]color.NRGBA, cc)
 		for i := range colors {
-			r, g, b := d.buf[i*3+0], d.buf[i*3+1], d.buf[i*3+2]
-			if lowColor {
+			r, g, b := data[i*3+0], data[i*3+1], data[i*3+2]
+			if typ == ChunkColor64 {
 				r, g, b = scaleColor64(r), scaleColor64(g), scaleColor64(b)
 			}
 			colors[i] = color.NRGBA{R: r, G: g, B: b, A: 255}
 		}
+		data = data[3*cc:]
 		c.Updates = append(c.Updates, PaletteUpdate{
 			Offset: colorOffset,
 			Colors: colors,
 		})
-		colorOffset += len(colors)
+		colorOffset += cc
 	}
 	return c, nil
 }
@@ -701,180 +708,110 @@ func scaleColor64(v byte) byte {
 	return byte(255 * int(min(v, 63)) / 63)
 }
 
-func readFLICopyChunk(r io.Reader, width, height int) (*FLICopyChunk, error) {
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
+func decodeFLICopyData(data []byte, width, height int) (*FLICopyChunk, error) {
+	c := &FLICopyChunk{Width: width, Height: height, Bitmap: data}
+	if exp := int64(width) * int64(height); int64(len(data)) < exp {
+		return c, fmt.Errorf("FLI copy chunk has %d bytes but expected %d (%dx%d)", len(data), exp, width, height)
 	}
-	if exp := width * height; len(b) < exp {
-		return nil, fmt.Errorf("FLI copy chunk has size %d but expected %d (%dx%d)", len(b), exp, width, height)
-	}
-	return &FLICopyChunk{Width: width, Height: height, Bitmap: b}, nil
+	return c, nil
 }
 
-func (d *Decoder) readPostageStampChunk(r io.Reader) (*PostageStampChunk, error) {
-	/*
-	   A "postage stamp" is a reduced image of the first frame of an animation. A postage stamp created by Autodesk Animator Pro has the preferred size of 100*63 (the actual size can vary) and uses a universal palette.
-
-	   The palette is an RGB cube with 6 levels of each red, green and blue. This totals 216 colors. An arbitrary RGB value (where each component is in the range of 0-255) is mapped into the six-cube space using:
-
-	   ((6*red)/256) * 36 + ((6*green)/256) * 6 + (6*blue)/256
-	   The PSTAMP chunk embeds another chunk. This is usually a BYTE_RUN chunk or a FLI_COPY chunk (for compressed and uncompressed images respectively). If the type of the embedded chunk is 18 again (the type of PSTAMP is also 18), that chunk contains a 256-byte color translation table. The translation table maps every palette index of the first frame to the universal six-cube color space. To display the postage stamp, a program decodes the image of the first frame and maps every pixel of that image to the six-cube color palette (using the translation table).
-	*/
-
-	var h struct {
-		Height uint16
-		Width  uint16
-		Xlate  uint16
+func decodePostageStampData(data []byte) (*PostageStampChunk, error) {
+	const stampHeaderSize = 6
+	if len(data) < stampHeaderSize+chunkHeaderSize {
+		return nil, errors.New("postage stamp premature end")
 	}
-	if err := binary.Read(r, binary.LittleEndian, &h); err != nil {
-		return nil, fmt.Errorf("failed to read header: %w", err)
+	c := &PostageStampChunk{
+		Height: binary.LittleEndian.Uint16(data[0:]),
+		Width:  binary.LittleEndian.Uint16(data[2:]),
+		Xlate:  binary.LittleEndian.Uint16(data[4:]),
 	}
-	ch, r, err := startReadingChunk(r)
-	if err != nil {
-		return nil, err
+	data = data[stampHeaderSize:]
+	size := binary.LittleEndian.Uint32(data)
+	typ := ChunkType(binary.LittleEndian.Uint16(data[4:]))
+	if size < chunkHeaderSize {
+		return nil, fmt.Errorf("postage stamp subchunk size invalid, expected >= %d got %d", chunkHeaderSize, size)
 	}
-	size := int(ch.Size) - 6
-	var subChunk Chunk
-	switch ch.Type {
+	var overrunErr error
+	if int64(size) > int64(len(data)) {
+		overrunErr = fmt.Errorf("%v chunk of size %d runs past the end of its postage stamp", typ, size)
+	} else {
+		data = data[:size]
+	}
+	data = data[chunkHeaderSize:]
+
+	var err error
+	switch typ {
 	case ChunkByteRun:
-		subChunk, err = readByteRunChunk(r, int(h.Width), int(h.Height))
-		if err != nil {
-			return nil, err
-		}
+		var ops []DrawOp
+		ops, err = decodeByteRunData(data, int(c.Width), int(c.Height))
+		c.Chunk = &DrawChunk{Type: typ, Ops: ops}
 	case ChunkFLICopy:
-		subChunk, err = readFLICopyChunk(r, int(h.Width), int(h.Height))
-		if err != nil {
-			return nil, err
-		}
+		c.Chunk, err = decodeFLICopyData(data, int(c.Width), int(c.Height))
 	case ChunkPostageStamp:
 		// A nested postage stamp is a 256 color translation table, which isn't supported.
 		return nil, errors.New("unsupported postage stamp palette remapping")
 	default:
-		// Read rather than allocate size bytes up front, since size comes from the file.
-		data, err := io.ReadAll(r)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read unknown chunk %v: %w", ch.Type, err)
+		if overrunErr != nil {
+			return nil, overrunErr
 		}
-		if len(data) < size {
-			return nil, fmt.Errorf("unknown chunk %v of size %d is truncated: %w", ch.Type, ch.Size, io.ErrUnexpectedEOF)
-		}
-		subChunk = &UnknownChunk{Type: ch.Type, Data: data}
+		c.Chunk = &UnknownChunk{Type: typ, Data: data}
 	}
-	return &PostageStampChunk{
-		Width:  h.Width,
-		Height: h.Height,
-		Xlate:  h.Xlate,
-		Chunk:  subChunk,
-	}, err
+	return c, errors.Join(err, overrunErr)
 }
 
-func readByteRunChunk(r io.Reader, width, height int) (*DrawChunk, error) {
-	// Not d.buf, since the returned ops reference this data.
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
-	ops, err := decodeByteRunData(data, width, height)
-	return &DrawChunk{Type: ChunkByteRun, Ops: ops}, err
-}
-
-func readDeltaFLIChunk(r io.Reader, width, height int) (*DrawChunk, error) {
-	// Not d.buf, since the returned ops reference this data.
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
-	ops, err := decodeDeltaFLI(data, width, height)
-	return &DrawChunk{Type: ChunkDeltaFLI, Ops: ops}, err
-}
-
-func readDeltaFLCChunk(r io.Reader, width, height int) (*DrawChunk, error) {
-	// Not d.buf, since the returned ops reference this data.
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
-	ops, err := decodeDeltaFLC(data, width, height)
-	return &DrawChunk{Type: ChunkDeltaFLC, Ops: ops}, err
-}
-
-func (d *Decoder) readPrefixChunk(r io.Reader) (*PrefixChunk, error) {
-	/*
-		TODO: decode this properly
-		The documentation seems to be wrong about the format here. Instead of a count of subchunks,
-		it seems that directly after the prefix chunk header comes "Celdata" after which comes the file path.
-
-		https://github.com/AnimatorPro/Animator-Pro/blob/6d0b68cd94bb5cfde2cdd05e9a7c8ee1e1cb3cbb/Pristine-Pro/FLICELIO.C#L38
-		https://github.com/AnimatorPro/Animator-Pro/blob/6d0b68cd94bb5cfde2cdd05e9a7c8ee1e1cb3cbb/Pristine-Pro/INC/FLICEL.H#L62
-		https://github.com/AnimatorPro/Animator-Pro/blob/6d0b68cd94bb5cfde2cdd05e9a7c8ee1e1cb3cbb/src/PJ/inc/vmagics.h#L40
-
-		size: uint32
-		type: uint16 // 2
-		version: uint16 // this is always zero it seems
-		cdatPosCenterXY: [2]int16 // center of cel
-		cdatPosStretchXY: [2]int16 // amount added to cel width and height, for width, if <= -width cel is flipped and width is amount < -width
-		cdatPosRotAngXYZ: [3]int16 // angle of rotation 0 to 5760 == 0 to 360 degrees for x y and z
-		curFrame: uint16 // current frame in cel file
-		nextFrameOffset: uint32 // offset to next (after current) frame in fli
-		tcolor: uint16 // pre translation tcolor for this cel
-		/ * total size 66 bytes * /
-		UBYTE cdpad[64 - POSTOSET(struct celdata,next_frame_oset)];
-
-		 -- though this doesn't exactly match what it seems to be, the size and type are correct though
-
-		 Prefix sub chunk types:
-		 https://github.com/AnimatorPro/Animator-Pro/blob/6d0b68cd94bb5cfde2cdd05e9a7c8ee1e1cb3cbb/src/PJ/poco/poekit/flicplay/fli.h#L39
-		FP_FREE 		= 0,			//	unused space
-		FP_FLIPATH		= 1,			//	fli path, valid in a cel or flx file
-		FP_VSETTINGS	= 2,			//	vsettings chunk
-			https://github.com/AnimatorPro/Animator-Pro/blob/6d0b68cd94bb5cfde2cdd05e9a7c8ee1e1cb3cbb/Pristine-Pro/VSETTING.C
-			https://github.com/AnimatorPro/Animator-Pro/blob/6d0b68cd94bb5cfde2cdd05e9a7c8ee1e1cb3cbb/src/PJ/inc/vsetfile.h#L24
-			https://github.com/AnimatorPro/Animator-Pro/blob/6d0b68cd94bb5cfde2cdd05e9a7c8ee1e1cb3cbb/Pristine-Pro/INC/VSETFILE.H#L21
-			https://github.com/AnimatorPro/Animator-Pro/blob/6d0b68cd94bb5cfde2cdd05e9a7c8ee1e1cb3cbb/src/V/globals.c#L10
-			https://github.com/AnimatorPro/Animator-Pro/blob/6d0b68cd94bb5cfde2cdd05e9a7c8ee1e1cb3cbb/src/V/jimk.h#L438
-			https://github.com/AnimatorPro/Animator-Pro/blob/6d0b68cd94bb5cfde2cdd05e9a7c8ee1e1cb3cbb/src/PLAY/jimk.h#L261
-		FP_CELDATA		= 3,			//	cel information chunk
-	*/
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
-	return &PrefixChunk{Data: b}, nil
-}
-
-func (d *Decoder) readFrameChunk(r io.Reader) (*FrameChunk, error) {
+// readFrameChunk returns the subchunks it could decode along with any errors.
+func (d *Decoder) readFrameChunk(ch chunkHeader, r *io.LimitedReader) (*FrameChunk, error) {
 	c := &FrameChunk{}
-	if err := binary.Read(r, binary.LittleEndian, &c.Header); err != nil {
-		return nil, fmt.Errorf("failed to read subchunk header: %w", err)
+	if ch.Size < frameHeaderSize {
+		return nil, fmt.Errorf("frame size invalid, expected >= %d got %d", frameHeaderSize, ch.Size)
 	}
-	c.Chunks = make([]Chunk, 0, c.Header.SubChunks)
+	if err := binary.Read(r, binary.LittleEndian, &c.Header); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("failed to read frame header: %w", err)
+	}
 	var errs []error
-	for range c.Header.SubChunks {
-		sc, err := d.readChunk(r, false)
+	for i := range int(c.Header.SubChunks) {
+		sch, sr, err := startReadingChunk(r)
+		if err != nil {
+			switch {
+			case !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF):
+				errs = append(errs, err)
+			case r.N == 0:
+				errs = append(errs, fmt.Errorf("frame ends after %d of %d subchunks", i, c.Header.SubChunks))
+			}
+			// Otherwise the file is truncated, which readTopChunk reports.
+			break
+		}
+		sc, err := d.readDataChunk(sch, sr)
 		if err != nil {
 			errs = append(errs, err)
-			if sc == nil {
-				return nil, errors.Join(errs...)
-			}
 		}
-		c.Chunks = append(c.Chunks, sc)
+		if sr.N > 0 && r.N == 0 {
+			errs = append(errs, fmt.Errorf("%v chunk of size %d runs past the end of its frame", sch.Type, sch.Size))
+		}
+		if sc != nil {
+			c.Chunks = append(c.Chunks, sc)
+		}
 	}
 	return c, errors.Join(errs...)
 }
 
+// decodeByteRunData returns the ops before the first error along with the error.
 func decodeByteRunData(data []byte, width, height int) ([]DrawOp, error) {
 	var ops []DrawOp
 	off := 0
 	for y := range height {
 		if off >= len(data) {
-			return nil, errors.New("rle data premature end")
+			return ops, errors.New("rle data premature end")
 		}
 		// Ignore the packet count since there can be more than 255 packets.
 		off++
 		for x := 0; x < width; {
 			if off >= len(data) {
-				return nil, errors.New("rle data premature end")
+				return ops, errors.New("rle data premature end")
 			}
 			n := int(int8(data[off]))
 			off++
@@ -884,7 +821,7 @@ func decodeByteRunData(data []byte, width, height int) ([]DrawOp, error) {
 				// Literal run of n pixels.
 				n = -n
 				if len(data)-off < n {
-					return nil, errors.New("rle data premature end")
+					return ops, errors.New("rle data premature end")
 				}
 				op.Count = 1
 				op.Value = data[off : off+min(n, width-x)]
@@ -893,7 +830,7 @@ func decodeByteRunData(data []byte, width, height int) ([]DrawOp, error) {
 			case n > 0:
 				// Single pixel repeated n times.
 				if off >= len(data) {
-					return nil, errors.New("rle data premature end")
+					return ops, errors.New("rle data premature end")
 				}
 				op.Count = min(n, width-x)
 				op.Value = data[off : off+1]
@@ -910,6 +847,7 @@ func decodeByteRunData(data []byte, width, height int) ([]DrawOp, error) {
 	return ops, nil
 }
 
+// decodeDeltaFLI returns the ops before the first error along with the error.
 func decodeDeltaFLI(data []byte, width, height int) ([]DrawOp, error) {
 	if len(data) < 4 {
 		return nil, errors.New("delta fli premature end")
@@ -927,14 +865,14 @@ func decodeDeltaFLI(data []byte, width, height int) ([]DrawOp, error) {
 	var ops []DrawOp
 	for y := startLine; y < startLine+lineCount; y++ {
 		if off >= len(data) {
-			return nil, errors.New("delta fli premature end")
+			return ops, errors.New("delta fli premature end")
 		}
 		packetCount := data[off]
 		off++
 		var x int
 		for range int(packetCount) {
 			if off+1 >= len(data) {
-				return nil, errors.New("delta fli premature end")
+				return ops, errors.New("delta fli premature end")
 			}
 			colSkip := int(data[off])
 			n := int(int8(data[off+1]))
@@ -949,7 +887,7 @@ func decodeDeltaFLI(data []byte, width, height int) ([]DrawOp, error) {
 			case n > 0:
 				// Literal run of n pixels.
 				if len(data)-off < n {
-					return nil, errors.New("delta fli premature end")
+					return ops, errors.New("delta fli premature end")
 				}
 				op.Count = 1
 				op.Value = data[off : off+min(n, width-x)]
@@ -958,7 +896,7 @@ func decodeDeltaFLI(data []byte, width, height int) ([]DrawOp, error) {
 			case n < 0:
 				// Single pixel repeated -n times.
 				if off >= len(data) {
-					return nil, errors.New("delta fli premature end")
+					return ops, errors.New("delta fli premature end")
 				}
 				op.Count = min(-n, width-x)
 				op.Value = data[off : off+1]
@@ -973,6 +911,7 @@ func decodeDeltaFLI(data []byte, width, height int) ([]DrawOp, error) {
 	return ops, nil
 }
 
+// decodeDeltaFLC returns the ops before the first error along with the error.
 func decodeDeltaFLC(data []byte, width, height int) ([]DrawOp, error) {
 	if len(data) <= 2 {
 		return nil, errors.New("delta flc premature end")
@@ -990,7 +929,7 @@ func decodeDeltaFLC(data []byte, width, height int) ([]DrawOp, error) {
 	opLoop:
 		for {
 			if off+1 >= len(data) {
-				return nil, errors.New("delta flc premature end")
+				return ops, errors.New("delta flc premature end")
 			}
 			op := uint16(data[off]) | (uint16(data[off+1]) << 8)
 			off += 2
@@ -999,7 +938,7 @@ func decodeDeltaFLC(data []byte, width, height int) ([]DrawOp, error) {
 				packetCount = int(op)
 				break opLoop
 			case 1:
-				return nil, errors.New("undefined op code found in FLC delta chunk")
+				return ops, errors.New("undefined op code found in FLC delta chunk")
 			case 2:
 				// Last pixel of the current line. Needed for odd widths since the
 				// packets below are word oriented.
@@ -1027,7 +966,7 @@ func decodeDeltaFLC(data []byte, width, height int) ([]DrawOp, error) {
 		var x int
 		for range packetCount {
 			if off+1 >= len(data) {
-				return nil, errors.New("delta flc premature end")
+				return ops, errors.New("delta flc premature end")
 			}
 			colSkip := int(data[off])
 			n := int(int8(data[off+1]))
@@ -1042,7 +981,7 @@ func decodeDeltaFLC(data []byte, width, height int) ([]DrawOp, error) {
 			case n > 0:
 				// Literal run of n words.
 				if len(data)-off < n*2 {
-					return nil, errors.New("delta flc premature end")
+					return ops, errors.New("delta flc premature end")
 				}
 				op.Count = 1
 				op.Value = data[off : off+min(n*2, width-x)]
@@ -1051,7 +990,7 @@ func decodeDeltaFLC(data []byte, width, height int) ([]DrawOp, error) {
 			case n < 0:
 				// Single word repeated -n times.
 				if len(data)-off < 2 {
-					return nil, errors.New("delta flc premature end")
+					return ops, errors.New("delta flc premature end")
 				}
 				n = -n
 				// Allow the last word to straddle the end of the scanline.

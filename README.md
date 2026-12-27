@@ -66,7 +66,7 @@ for c, err := range d.Chunks() {
 }
 ```
 
-Iteration stops at the end of the file. A partially decoded chunk comes with its error and iteration continues; an error without a chunk ends iteration. A chunk that runs past the end of the file gives an error wrapping `io.ErrUnexpectedEOF` that includes the chunk's offset. `ReadChunk` reads one chunk at a time and returns `io.EOF` at the end of the file.
+Iteration stops at the end of the file. A partially decoded chunk comes with its error and iteration continues; an error without a chunk ends iteration. A subchunk that can't be decoded is left out of its frame, and the frame comes with the error. A chunk that runs past the end of the file gives an error wrapping `io.ErrUnexpectedEOF` that includes the chunk's offset. A subchunk that runs past the end of its frame is reported as a different error, since the file itself isn't cut short. `ReadChunk` reads one chunk at a time and returns `io.EOF` at the end of the file.
 
 `Chunk` is an interface. Concrete types include `*FrameChunk` (containing subchunks), `*DrawChunk` (RLE byte-run/delta ops), `*ColorChunk` (palette updates), `*FLICopyChunk`, `*BlackChunk`, and `*PostageStampChunk`. Unrecognized chunk types come back as `*UnknownChunk` with their raw data. `ChunkType()` returns a `flic.ChunkType`, which can be compared against constants such as `flic.ChunkByteRun` and `flic.ChunkDeltaFLC`, and prints as the chunk type's name.
 
