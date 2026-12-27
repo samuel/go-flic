@@ -818,6 +818,14 @@ func (d *Decoder) readFrameChunk(ch chunkHeader, r *io.LimitedReader) (*FrameChu
 			// Otherwise the file is truncated, which readTopChunk reports.
 			break
 		}
+		if sch.Type == ChunkFLICopy && i == int(c.Header.SubChunks)-1 {
+			// Animator and Animator Pro store a size that is 2 bytes too small, rounded
+			// up to an even number. The missing pixels are in the rest of the frame.
+			pixels := int64(d.Header.Width) * int64(d.Header.Height)
+			if sr.N == pixels-2+pixels%2 && r.N >= pixels {
+				sr.N = pixels
+			}
+		}
 		sc, err := d.readDataChunk(sch, sr)
 		if err != nil {
 			errs = append(errs, err)
@@ -974,20 +982,23 @@ func decodeDeltaFLC(data []byte, width, height int) ([]DrawOp, error) {
 			case 2:
 				// Last pixel of the current line. Needed for odd widths since the
 				// packets below are word oriented.
-				if y >= 0 && y < height {
-					ops = append(ops, DrawOp{
-						X:     width - 1,
-						Y:     y,
-						Count: 1,
-						Value: []byte{byte(op & 0xff)},
-					})
+				if y >= height {
+					return ops, fmt.Errorf("%w: line %d is outside the image height %d", ErrCorruptDelta, y, height)
 				}
+				ops = append(ops, DrawOp{
+					X:     width - 1,
+					Y:     y,
+					Count: 1,
+					Value: []byte{byte(op & 0xff)},
+				})
 			case 3:
 				// The op holds a negative line skip count.
 				y -= int(int16(op))
 			}
 		}
-		if y < 0 || y >= height {
+		// Some writers store an unchanged frame as one line without packets that skips
+		// the whole image.
+		if y > height || (y == height && packetCount > 0) {
 			return ops, fmt.Errorf("%w: line %d is outside the image height %d", ErrCorruptDelta, y, height)
 		}
 		if packetCount == 0 {

@@ -186,3 +186,64 @@ func TestFramesErrors(t *testing.T) {
 		t.Errorf("expected %d iterations, got %d", len(want), i)
 	}
 }
+
+// TestDeltaFLCSkipToEnd verifies that skipping to the end of the image is valid if
+// nothing is drawn there.
+func TestDeltaFLCSkipToEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data []byte
+		ok   bool
+	}{
+		{"NoPackets", []byte{1, 0, 0xfe, 0xff, 0, 0}, true},
+		{"Packet", []byte{1, 0, 0xfe, 0xff, 1, 0, 0, 1, 5, 6}, false},
+		{"LastPixel", []byte{1, 0, 0xfe, 0xff, 5, 0x80, 0, 0}, false},
+		{"PastEnd", []byte{1, 0, 0xfd, 0xff, 0, 0}, false},
+		{"LineAfterEnd", []byte{2, 0, 0xfe, 0xff, 0, 0, 0, 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ops, err := decodeDeltaFLC(tc.data, 2, 2)
+			if len(ops) != 0 {
+				t.Errorf("expected no ops, got %+v", ops)
+			}
+			if tc.ok && err != nil {
+				t.Errorf("unexpected error %v", err)
+			}
+			if !tc.ok && !errors.Is(err, ErrCorruptDelta) {
+				t.Errorf("expected ErrCorruptDelta, got %v", err)
+			}
+		})
+	}
+}
+
+// TestFLICopyAnimatorSize verifies that a FLICopy chunk with the size Animator
+// stores, which is 2 bytes too small, still gives the whole image.
+func TestFLICopyAnimatorSize(t *testing.T) {
+	even := setSize(chunk(ChunkFLICopy, 1, 2, 3, 4), 2*2+4)
+	// Animator rounds the size of an odd image up and adds a pad byte.
+	odd := setSize(chunk(ChunkFLICopy, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0), 3*3+5)
+	for _, tc := range []struct {
+		name  string
+		h     Header
+		frame []byte
+		want  []byte
+		err   string
+	}{
+		{"Even", Header{Width: 2, Height: 2}, frame(even), []byte{1, 2, 3, 4}, ""},
+		{"Odd", Header{Width: 3, Height: 3}, frame(odd), []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}, ""},
+		{"NoPixelsLeft", Header{Width: 2, Height: 2}, frame(even[:chunkHeaderSize+2]), []byte{1, 2, 0, 0}, "FLI copy chunk has 2 bytes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.h.Frames = 2
+			next := frame()
+			g, err := RenderGIF(bytes.NewReader(flcFile(t, tc.h, tc.frame, next)), nil)
+			checkPix(t, g, tc.want, tc.want)
+			if tc.err == "" && err != nil {
+				t.Errorf("unexpected error %v", err)
+			}
+			if tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
+				t.Errorf("expected an error containing %q, got %v", tc.err, err)
+			}
+		})
+	}
+}
