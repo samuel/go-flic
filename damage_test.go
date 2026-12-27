@@ -139,3 +139,26 @@ func TestReadError(t *testing.T) {
 		})
 	}
 }
+
+// TestCorruptDelta verifies that a delta that draws outside the image keeps the
+// operations before that point, and that later frames are still rendered.
+func TestCorruptDelta(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delta []byte
+		want  []byte
+	}{
+		{"FLIColumn", chunk(ChunkDeltaFLI, 0, 0, 2, 0, 1, 0, 2, 5, 6, 1, 9, 1, 7), []byte{5, 6, 1, 1}},
+		{"FLCColumn", chunk(ChunkDeltaFLC, 2, 0, 1, 0, 0, 1, 5, 6, 1, 0, 9, 1, 7, 8), []byte{5, 6, 1, 1}},
+		{"FLCLine", chunk(ChunkDeltaFLC, 2, 0, 1, 0, 0, 1, 5, 6, 0xfb, 0xff, 0, 0), []byte{5, 6, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := flcFile(t, Header{}, frame(fill(1)), frame(tc.delta), frame(fill(3)))
+			g, err := RenderGIF(bytes.NewReader(data), nil)
+			checkPix(t, g, solid(1), tc.want, solid(3))
+			if !errors.Is(err, ErrCorruptDelta) {
+				t.Errorf("expected ErrCorruptDelta, got %v", err)
+			}
+		})
+	}
+}

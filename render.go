@@ -18,6 +18,9 @@ var (
 	// ErrPixelLimit is wrapped by the error RenderGIF returns when the frames
 	// would exceed Options.MaxPixels.
 	ErrPixelLimit = errors.New("flic: pixel limit exceeded")
+	// ErrUnsupportedChunk is wrapped by the error RenderGIF returns when it had to
+	// leave out image chunks of a type it can't render.
+	ErrUnsupportedChunk = errors.New("flic: unsupported image chunk")
 )
 
 // maxGIFDelay is the longest delay a GIF can store, in centiseconds.
@@ -25,9 +28,11 @@ const maxGIFDelay = math.MaxUint16
 
 // RenderGIF renders each frame of a FLIC as a full image. The result can be encoded
 // with gif.EncodeAll, but full frames make a large file, so running it through a GIF
-// optimizer first is worthwhile. Unknown chunks are ignored. On a read error, the
-// frames rendered so far are returned along with the error. Once the frames would
-// exceed Options.MaxPixels, rendering stops with an error wrapping ErrPixelLimit.
+// optimizer first is worthwhile. For damaged input, the frames that could be
+// rendered are returned along with the error. Image chunks that can't be rendered
+// are left out and reported once per type with an error wrapping
+// ErrUnsupportedChunk. Other unknown chunks are ignored. Once the frames would exceed
+// Options.MaxPixels, rendering stops with an error wrapping ErrPixelLimit.
 func RenderGIF(r io.Reader, opts *Options) (*gif.GIF, error) {
 	d, err := NewDecoder(r, opts)
 	if err != nil {
@@ -54,6 +59,7 @@ func RenderGIF(r io.Reader, opts *Options) (*gif.GIF, error) {
 	}
 
 	var errs []error
+	unsupported := make(map[ChunkType]bool)
 	pal := make([]color.Color, 256)
 	for i := range pal {
 		pal[i] = color.NRGBA{A: 255}
@@ -84,6 +90,14 @@ loop:
 					ApplyFLICopyChunk(im, sc)
 				case *BlackChunk:
 					ApplyBlackChunk(im)
+				case *UnknownChunk:
+					switch sc.Type {
+					case ChunkDTAByteRun, ChunkDTACopy, ChunkDTADelta:
+						if !unsupported[sc.Type] {
+							unsupported[sc.Type] = true
+							errs = append(errs, fmt.Errorf("%w: %v, first in frame %d", ErrUnsupportedChunk, sc.Type, len(g.Image)+1))
+						}
+					}
 				}
 			}
 			im2 := image.NewPaletted(im.Bounds(), append([]color.Color(nil), im.Palette...))

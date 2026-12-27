@@ -27,6 +27,10 @@ const (
 	// Password-protected files scramble the type field so that other readers reject them.
 )
 
+// ErrCorruptDelta is wrapped by the error for a delta chunk that draws outside the
+// image. The operations before that point are kept.
+var ErrCorruptDelta = errors.New("corrupt delta data")
+
 // Header is the 128-byte header at the start of a FLIC file.
 type Header struct {
 	Size         uint32   // Size of FLIC including this header
@@ -216,7 +220,8 @@ type Decoder struct {
 }
 
 // NewDecoder reads the file header from r and returns a decoder for the chunks
-// that follow. It returns an error for unsupported file types and zero dimensions.
+// that follow. It returns an error for unsupported file types and color depths, and
+// for zero dimensions.
 func NewDecoder(r io.Reader, opts *Options) (*Decoder, error) {
 	cr := &countingReader{r: r}
 	d := &Decoder{
@@ -237,6 +242,10 @@ func NewDecoder(r io.Reader, opts *Options) (*Decoder, error) {
 	}
 	if d.Header.Width == 0 || d.Header.Height == 0 {
 		return nil, fmt.Errorf("flic: invalid dimensions %dx%d", d.Header.Width, d.Header.Height)
+	}
+	// Some writers may leave the depth unset.
+	if d.Header.Depth != 0 && d.Header.Depth != 8 {
+		return nil, fmt.Errorf("flic: unsupported color depth %d", d.Header.Depth)
 	}
 	return d, nil
 }
@@ -898,8 +907,7 @@ func decodeDeltaFLI(data []byte, width, height int) ([]DrawOp, error) {
 			off += 2
 			x += colSkip
 			if x >= width {
-				// Corrupt data; return what we have.
-				return ops, nil
+				return ops, fmt.Errorf("%w: column %d on line %d is outside the image width %d", ErrCorruptDelta, x, y, width)
 			}
 			op := DrawOp{X: x, Y: y}
 			switch {
@@ -975,8 +983,7 @@ func decodeDeltaFLC(data []byte, width, height int) ([]DrawOp, error) {
 			}
 		}
 		if y < 0 || y >= height {
-			// Corrupt data; return what we have.
-			return ops, nil
+			return ops, fmt.Errorf("%w: line %d is outside the image height %d", ErrCorruptDelta, y, height)
 		}
 		if packetCount == 0 {
 			y++
@@ -992,8 +999,7 @@ func decodeDeltaFLC(data []byte, width, height int) ([]DrawOp, error) {
 			off += 2
 			x += colSkip
 			if x >= width {
-				// Corrupt data; return what we have.
-				return ops, nil
+				return ops, fmt.Errorf("%w: column %d on line %d is outside the image width %d", ErrCorruptDelta, x, y, width)
 			}
 			op := DrawOp{X: x, Y: y}
 			switch {

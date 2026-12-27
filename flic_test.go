@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -189,8 +190,8 @@ func TestDecodeDeltaFLCLineSkipPastHeight(t *testing.T) {
 	}
 
 	ops, err := decodeDeltaFLC(data, width, height)
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, ErrCorruptDelta) {
+		t.Errorf("expected ErrCorruptDelta, got %v", err)
 	}
 	if len(ops) != 0 {
 		t.Errorf("expected no ops past the image bottom, got %d: %+v", len(ops), ops)
@@ -670,8 +671,8 @@ func TestDecodeDeltaFLI(t *testing.T) {
 		9, 1, 1, // skip 9, past the end of the line
 	}
 	ops, err := decodeDeltaFLI(data, width, height)
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, ErrCorruptDelta) {
+		t.Errorf("expected ErrCorruptDelta, got %v", err)
 	}
 	want := []DrawOp{
 		{X: 2, Y: 1, Count: 1, Value: []byte{5, 6}},
@@ -859,4 +860,33 @@ func TestRenderGIFMaxPixelsHuge(t *testing.T) {
 	if err == nil || g != nil {
 		t.Errorf("expected an error and no output, got %v", err)
 	}
+}
+
+func TestUnsupportedDepth(t *testing.T) {
+	for depth, wantErr := range map[uint16]bool{0: false, 8: false, 1: true, 16: true} {
+		_, err := NewDecoder(bytes.NewReader(flcFile(t, Header{Depth: depth})), nil)
+		if (err != nil) != wantErr {
+			t.Errorf("depth %d: want error %v, got %v", depth, wantErr, err)
+		}
+	}
+}
+
+// TestUnsupportedChunk verifies that image chunks that can't be rendered are
+// reported once per type, and that metadata chunks are ignored.
+func TestUnsupportedChunk(t *testing.T) {
+	dta := frame(chunk(ChunkDTACopy, 1, 2, 3, 4))
+	g, err := RenderGIF(bytes.NewReader(flcFile(t, Header{}, frame(fill(1)), dta, dta)), nil)
+	checkPix(t, g, solid(1), solid(1), solid(1))
+	if !errors.Is(err, ErrUnsupportedChunk) {
+		t.Fatalf("expected ErrUnsupportedChunk, got %v", err)
+	}
+	if n := strings.Count(err.Error(), "DTACopy"); n != 1 {
+		t.Errorf("expected one report, got %d: %v", n, err)
+	}
+
+	g, err = RenderGIF(bytes.NewReader(flcFile(t, Header{}, frame(fill(1), chunk(ChunkLabel, 1, 2)))), nil)
+	if err != nil {
+		t.Error(err)
+	}
+	checkPix(t, g, solid(1))
 }

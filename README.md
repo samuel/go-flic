@@ -86,6 +86,8 @@ if errors.As(err, &skipped) {
 
 Resync is off by default because recovered frames may not look right. Each delta frame changes the frame before it, so if the damage replaced frames, the frames after it are drawn on the wrong image.
 
+A delta chunk that draws outside the image gives an error wrapping `flic.ErrCorruptDelta`. The part of the chunk before that point is kept, so the output can still be used. Errors are joined, so a match doesn't mean it was the only problem.
+
 ### Rendering to GIF
 
 ```go
@@ -111,14 +113,14 @@ Because every frame is a full image, a small file whose header claims large dime
 g, err := flic.RenderGIF(f, &flic.Options{MaxPixels: 100 << 20})
 ```
 
-A FLIC ends with a ring frame that brings the animation back to its first frame. A GIF loops on its own, so `RenderGIF` leaves the ring frame out, but only when the file has one more frame than the header says and that frame matches the first one. Delays are rounded to the nearest centisecond, the GIF unit. Unknown chunks are ignored; use `Decode` or `Chunks` to see them.
+A FLIC ends with a ring frame that brings the animation back to its first frame. A GIF loops on its own, so `RenderGIF` leaves the ring frame out, but only when the file has one more frame than the header says and that frame matches the first one. Delays are rounded to the nearest centisecond, the GIF unit. DTA image chunks can't be rendered, so frames that use them are missing content and the result comes with an error wrapping `flic.ErrUnsupportedChunk`. Other unknown chunks are ignored; use `Decode` or `Chunks` to see them.
 
 For lower-level rendering, the `ApplyDrawChunk`, `ApplyColorChunk`, `ApplyFLICopyChunk`, `ApplyBlackChunk`, and `ApplyDrawOps` helpers apply chunks to an `*image.Paletted`, and `RenderPostageStamp` renders a postage-stamp thumbnail using `PostageStampPalette()`. A stamp can hold a color table (`*PostageStampTableChunk`) to apply to the first frame instead of an image. `RenderPostageStamp` returns an error for those.
 
 ### Limitations
 
 - Only the classic FLI (0xAF11) and FLC (0xAF12) types are accepted. The EGI extensions (0xAF30, 0xAF31, 0xAF44) are rejected.
-- Only 8-bit paletted content is rendered.
+- Only 8-bit paletted content is supported. Files with another color depth are rejected.
 - `RenderGIF` ignores the per-frame delay override in FLC frames and uses the header speed for every frame.
 
 ## Layout
