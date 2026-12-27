@@ -2,16 +2,20 @@
 //
 // Usage:
 //
-//	flic2gif [-o out.gif] [-resync] in.flc
+//	flic2gif [-o out.gif] [-resync] [-max-pixels n] in.flc
 //
 // The output defaults to the input name with a .gif extension. If the input is
 // damaged, the frames that could be rendered are still written, the error is
-// logged, and the exit status is 1.
+// logged, and the exit status is 1. Delays shorter than 20 ms are raised to 20 ms,
+// since many viewers play them much slower.
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -24,9 +28,10 @@ import (
 func main() {
 	out := flag.String("o", "", "output file (default: input name with a .gif extension)")
 	resync := flag.Bool("resync", false, "skip damaged data instead of stopping at it")
+	maxPixels := flag.Int("max-pixels", 0, "stop once the frames would exceed this many pixels in total (0 for no limit)")
 	flag.Usage = func() {
 		//nolint:errcheck // Nothing to do if usage can't be printed.
-		fmt.Fprintf(flag.CommandLine.Output(), "usage: flic2gif [-o out.gif] [-resync] in.flc\n")
+		fmt.Fprintf(flag.CommandLine.Output(), "usage: flic2gif [-o out.gif] [-resync] [-max-pixels n] in.flc\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -38,13 +43,17 @@ func main() {
 	if *out == "" {
 		*out = strings.TrimSuffix(in, filepath.Ext(in)) + ".gif"
 	}
-	if err := run(in, *out, *resync); err != nil {
+	if err := run(in, *out, &flic.Options{Resync: *resync, MaxPixels: *maxPixels}); err != nil {
 		slog.Error("flic2gif", "input", in, "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(in, out string, resync bool) error {
+// minDelay is the shortest frame delay to write, in centiseconds. Many viewers play
+// shorter delays at about 100 ms.
+const minDelay = 2
+
+func run(in, out string, opts *flic.Options) error {
 	f, err := os.Open(in)
 	if err != nil {
 		return err
@@ -52,26 +61,73 @@ func run(in, out string, resync bool) error {
 	//nolint:errcheck // Opened read-only.
 	defer f.Close()
 
-	g, renderErr := flic.RenderGIF(f, &flic.Options{Resync: resync})
+	inInfo, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if outInfo, err := os.Stat(out); err == nil && os.SameFile(inInfo, outInfo) {
+		return fmt.Errorf("output %s is the input file", out)
+	}
+
+	g, renderErr := flic.RenderGIF(f, opts)
 	if g == nil {
 		return renderErr
+	}
+	for i, d := range g.Delay {
+		g.Delay[i] = max(d, minDelay)
 	}
 	// OptimizeGIF merges identical frames, so count them first.
 	frames := len(g.Image)
 
-	fo, err := os.Create(out)
+	err = writeFile(out, func(w io.Writer) error {
+		return gifopt.OptimizeGIF(w, g, nil)
+	})
+	if err != nil {
+		return fmt.Errorf("writing %s: %w", out, err)
+	}
+	if renderErr != nil {
+		return fmt.Errorf("wrote %d frames to %s, but there were errors: %w", frames, out, renderErr)
+	}
+	return nil
+}
+
+// writeFile writes a file through a temporary file in the same directory, so that
+// a failure doesn't leave a partial file or destroy an existing one. An existing
+// path that isn't a regular file, such as a device, is written directly.
+func writeFile(path string, write func(io.Writer) error) error {
+	info, err := os.Stat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return err
+	case !info.Mode().IsRegular():
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		return errors.Join(write(f), f.Close())
+	default:
+		// Replace the target of a symbolic link, not the link.
+		if path, err = filepath.EvalSymlinks(path); err != nil {
+			return err
+		}
+	}
+
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	//nolint:gosec // The same permissions as os.Create, which the umask restricts.
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return err
 	}
-	if err := gifopt.OptimizeGIF(fo, g, nil); err != nil {
-		_ = fo.Close() // The write error is the one to report.
-		return fmt.Errorf("writing %s: %w", out, err)
+	err = errors.Join(write(f), f.Close())
+	if err == nil && info != nil {
+		err = os.Chmod(tmp, info.Mode().Perm())
 	}
-	if err := fo.Close(); err != nil {
-		return err
+	if err == nil {
+		err = os.Rename(tmp, path)
 	}
-	if renderErr != nil {
-		return fmt.Errorf("wrote %d frames to %s, but the input is damaged: %w", frames, out, renderErr)
+	if err != nil {
+		return errors.Join(err, os.Remove(tmp))
 	}
 	return nil
 }

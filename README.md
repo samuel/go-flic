@@ -15,9 +15,12 @@ go install samuelks.com/flic/cmd/flic2gif@latest
 flic2gif anim.flc                 # writes anim.gif
 flic2gif -o out.gif anim.flc
 flic2gif -resync damaged.fli      # skip damaged data
+flic2gif -max-pixels 100000000 untrusted.flc
 ```
 
-If the input is damaged, `flic2gif` still writes the frames it could render, logs the error, and exits with status 1.
+If the input is damaged, `flic2gif` still writes the frames it could render, logs the error, and exits with status 1. Set `-max-pixels` for untrusted input, since a small file can otherwise need gigabytes of memory.
+
+Frame delays shorter than 20 ms are raised to 20 ms, because many viewers play them at about 100 ms.
 
 ## Usage
 
