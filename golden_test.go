@@ -1,6 +1,7 @@
 package flic
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -29,27 +30,11 @@ func TestGolden(t *testing.T) {
 	}
 	got := make(map[string][]goldenFrame)
 	for _, path := range files {
-		f, err := os.Open(path)
-		if err != nil {
-			t.Fatal(err)
+		name := filepath.Base(path)
+		got[name] = renderGolden(t, path, nil)
+		if name == "phasers.fli" {
+			got[name+" resync"] = renderGolden(t, path, &Options{Resync: true})
 		}
-		// Damaged files are expected to fail partway; their frames are still checked.
-		g, _ := RenderGIF(f, nil)
-		_ = f.Close() // Opened read-only.
-		if g == nil {
-			t.Fatalf("%s: no frames rendered", path)
-		}
-		var frames []goldenFrame
-		for i, im := range g.Image {
-			h := sha256.New()
-			for _, c := range im.Palette {
-				nc := color.NRGBAModel.Convert(c).(color.NRGBA)
-				h.Write([]byte{nc.R, nc.G, nc.B, nc.A})
-			}
-			h.Write(im.Pix)
-			frames = append(frames, goldenFrame{Delay: g.Delay[i], Hash: hex.EncodeToString(h.Sum(nil))})
-		}
-		got[filepath.Base(path)] = frames
 	}
 
 	if *update {
@@ -92,4 +77,28 @@ func TestGolden(t *testing.T) {
 			t.Errorf("%s: in %s but not in testdata", name, goldenPath)
 		}
 	}
+}
+
+func renderGolden(t *testing.T, path string, opts *Options) []goldenFrame {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Damaged files are expected to have errors; their frames are still checked.
+	g, _ := RenderGIF(bytes.NewReader(b), opts)
+	if g == nil {
+		t.Fatalf("%s: no frames rendered", path)
+	}
+	var frames []goldenFrame
+	for i, im := range g.Image {
+		h := sha256.New()
+		for _, c := range im.Palette {
+			nc := color.NRGBAModel.Convert(c).(color.NRGBA)
+			h.Write([]byte{nc.R, nc.G, nc.B, nc.A})
+		}
+		h.Write(im.Pix)
+		frames = append(frames, goldenFrame{Delay: g.Delay[i], Hash: hex.EncodeToString(h.Sum(nil))})
+	}
+	return frames
 }

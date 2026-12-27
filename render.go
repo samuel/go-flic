@@ -39,8 +39,6 @@ func RenderGIF(r io.Reader, opts *Options) (*gif.GIF, error) {
 		return nil, err
 	}
 
-	// GIF delays are in centiseconds.
-	delay := int(min((d.Header.FrameDelay()+5*time.Millisecond)/(10*time.Millisecond), maxGIFDelay))
 	var maxPixels int64
 	if opts != nil {
 		maxPixels = int64(opts.MaxPixels)
@@ -104,7 +102,7 @@ loop:
 			copy(im2.Pix, im.Pix)
 			g.Image = append(g.Image, im2)
 			// The per-frame delay override is ignored because it doesn't look reliable.
-			g.Delay = append(g.Delay, delay)
+			g.Delay = append(g.Delay, gifDelay(d.Header.FrameDelay(), len(g.Delay)))
 		}
 	}
 	dropRingFrame(g, int(d.Header.Frames))
@@ -118,6 +116,17 @@ loop:
 		return nil, ErrNoFrames
 	}
 	return g, nil
+}
+
+// gifDelay returns the delay of frame i in centiseconds, given the exact delay
+// between frames. It rounds the time each frame starts rather than the delay, so
+// that rounding errors don't add up over the animation.
+func gifDelay(delay time.Duration, i int) int {
+	const cs = 10 * time.Millisecond
+	delay = min(delay, maxGIFDelay*cs)
+	start := (time.Duration(i)*delay + cs/2) / cs
+	end := (time.Duration(i+1)*delay + cs/2) / cs
+	return int(end - start)
 }
 
 // dropRingFrame removes the ring frame, the extra last frame that returns the

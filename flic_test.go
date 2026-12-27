@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -541,11 +542,11 @@ func TestRenderGIFFrames(t *testing.T) {
 	for _, tc := range []struct {
 		file       string
 		wantFrames int
-		wantDelay  int
+		wantTotal  int // Sum of the delays
 	}{
-		{"alex.flc", 3, 7},     // 71 ms
-		{"ship.flc", 2, 7},     // 71 ms
-		{"phasers.fli", 60, 3}, // 2/70 s, about 28.6 ms
+		{"alex.flc", 3, 21},      // 3 * 71 ms
+		{"ship.flc", 2, 14},      // 2 * 71 ms
+		{"phasers.fli", 60, 171}, // 60 * 2/70 s
 	} {
 		t.Run(tc.file, func(t *testing.T) {
 			f, err := os.Open(filepath.Join("testdata", tc.file))
@@ -561,11 +562,12 @@ func TestRenderGIFFrames(t *testing.T) {
 			if len(g.Image) != tc.wantFrames {
 				t.Errorf("expected %d frames, got %d", tc.wantFrames, len(g.Image))
 			}
-			for i, d := range g.Delay {
-				if d != tc.wantDelay {
-					t.Errorf("frame %d: expected delay %d, got %d", i, tc.wantDelay, d)
-					break
-				}
+			var total int
+			for _, d := range g.Delay {
+				total += d
+			}
+			if total != tc.wantTotal {
+				t.Errorf("expected a total delay of %d, got %d", tc.wantTotal, total)
 			}
 		})
 	}
@@ -889,4 +891,14 @@ func TestUnsupportedChunk(t *testing.T) {
 		t.Error(err)
 	}
 	checkPix(t, g, solid(1))
+}
+
+func TestGIFDelay(t *testing.T) {
+	var got []int
+	for i := range 7 {
+		got = append(got, gifDelay(time.Second/35, i))
+	}
+	if want := []int{3, 3, 3, 2, 3, 3, 3}; !slices.Equal(got, want) {
+		t.Errorf("want %v, got %v", want, got)
+	}
 }

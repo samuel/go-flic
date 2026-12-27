@@ -113,7 +113,7 @@ Because every frame is a full image, a small file whose header claims large dime
 g, err := flic.RenderGIF(f, &flic.Options{MaxPixels: 100 << 20})
 ```
 
-A FLIC ends with a ring frame that brings the animation back to its first frame. A GIF loops on its own, so `RenderGIF` leaves the ring frame out, but only when the file has one more frame than the header says and that frame matches the first one. Delays are rounded to the nearest centisecond, the GIF unit. DTA image chunks can't be rendered, so frames that use them are missing content and the result comes with an error wrapping `flic.ErrUnsupportedChunk`. Other unknown chunks are ignored; use `Decode` or `Chunks` to see them.
+A FLIC ends with a ring frame that brings the animation back to its first frame. A GIF loops on its own, so `RenderGIF` leaves the ring frame out, but only when the file has one more frame than the header says and that frame matches the first one. GIF delays are in centiseconds, so the delays can differ by one between frames to keep the overall speed right. DTA image chunks can't be rendered, so frames that use them are missing content and the result comes with an error wrapping `flic.ErrUnsupportedChunk`. Other unknown chunks are ignored; use `Decode` or `Chunks` to see them.
 
 For lower-level rendering, the `ApplyDrawChunk`, `ApplyColorChunk`, `ApplyFLICopyChunk`, `ApplyBlackChunk`, and `ApplyDrawOps` helpers apply chunks to an `*image.Paletted`, and `RenderPostageStamp` renders a postage-stamp thumbnail using `PostageStampPalette()`. A stamp can hold a color table (`*PostageStampTableChunk`) to apply to the first frame instead of an image. `RenderPostageStamp` returns an error for those.
 
