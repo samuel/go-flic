@@ -2,12 +2,16 @@
 //
 // Usage:
 //
-//	flic2gif [-o out.gif] [-resync] [-max-pixels n] in.flc
+//	flic2gif [options] in.flc
 //
 // The output defaults to the input name with a .gif extension. If the input is
 // damaged, the frames that could be rendered are still written, the error is
 // logged, and the exit status is 1. Delays shorter than 20 ms are raised to 20 ms,
 // since many viewers play them much slower.
+//
+// The -O, -concurrency and -lossy-* flags control the size of the output and are the
+// same as those of the gifopt command. The output is lossless without -lossy-* flags.
+// Run flic2gif -h for all flags.
 package main
 
 import (
@@ -24,15 +28,17 @@ import (
 
 	"samuelks.com/flic"
 	"samuelks.com/gifopt"
+	"samuelks.com/gifopt/gifoptflag"
 )
 
 func main() {
 	out := flag.String("o", "", "output file (default: input name with a .gif extension)")
 	resync := flag.Bool("resync", false, "skip damaged data instead of stopping at it")
 	maxPixels := flag.Int("max-pixels", 0, "stop once the frames would exceed this many pixels in total (0 for no limit)")
+	gifFlags := gifoptflag.Register(flag.CommandLine)
 	flag.Usage = func() {
 		//nolint:errcheck // Nothing to do if usage can't be printed.
-		fmt.Fprintf(flag.CommandLine.Output(), "usage: flic2gif [-o out.gif] [-resync] [-max-pixels n] in.flc\n")
+		fmt.Fprintf(flag.CommandLine.Output(), "usage: flic2gif [options] in.flc\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -40,11 +46,16 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
+	gifOpts, err := gifFlags.Options()
+	if err != nil {
+		slog.Error("flic2gif", "err", err)
+		os.Exit(2)
+	}
 	in := flag.Arg(0)
 	if *out == "" {
 		*out = strings.TrimSuffix(in, filepath.Ext(in)) + ".gif"
 	}
-	if err := run(in, *out, &flic.Options{Resync: *resync, MaxPixels: *maxPixels}); err != nil {
+	if err := run(in, *out, &flic.Options{Resync: *resync, MaxPixels: *maxPixels}, &gifOpts); err != nil {
 		slog.Error("flic2gif", "input", in, "err", err)
 		os.Exit(1)
 	}
@@ -54,7 +65,7 @@ func main() {
 // shorter delays at about 100 ms.
 const minDelay = 2
 
-func run(in, out string, opts *flic.Options) error {
+func run(in, out string, opts *flic.Options, gifOpts *gifopt.Options) error {
 	f, err := os.Open(in)
 	if err != nil {
 		return err
@@ -81,7 +92,7 @@ func run(in, out string, opts *flic.Options) error {
 	frames := len(g.Image)
 
 	err = writeFile(out, func(w io.Writer) error {
-		return gifopt.OptimizeGIF(context.Background(), w, g, nil)
+		return gifopt.OptimizeGIF(context.Background(), w, g, gifOpts)
 	})
 	if err != nil {
 		return fmt.Errorf("writing %s: %w", out, err)

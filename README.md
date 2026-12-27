@@ -16,7 +16,11 @@ flic2gif anim.flc                 # writes anim.gif
 flic2gif -o out.gif anim.flc
 flic2gif -resync damaged.fli      # skip damaged data
 flic2gif -max-pixels 100000000 untrusted.flc
+flic2gif -lossy-target-size 500K anim.flc  # as good as fits in 500 KB
+flic2gif -lossy-max-width 160 anim.flc     # scaled down to 160 pixels wide
 ```
+
+The `-O`, `-concurrency` and `-lossy-*` flags control the size of the GIF and are the same as those of the [`gifopt`](https://github.com/samuel/go-gifopt) command. The output is lossless unless you use a `-lossy-*` flag. Run `flic2gif -h` for the full list.
 
 If the input is damaged, `flic2gif` still writes the frames it could render, logs the error, and exits with status 1. Set `-max-pixels` for untrusted input, since a small file can otherwise need gigabytes of memory.
 

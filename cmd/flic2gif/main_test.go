@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"samuelks.com/flic"
+	"samuelks.com/gifopt"
 )
 
 const testdata = "../../testdata"
@@ -43,7 +44,7 @@ func checkOnlyFile(t *testing.T, path string) {
 
 func TestRun(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out.gif")
-	if err := run(filepath.Join(testdata, "ship.flc"), out, nil); err != nil {
+	if err := run(filepath.Join(testdata, "ship.flc"), out, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if g := decodeGIF(t, out); g.Config.Width != 640 || g.Config.Height != 480 {
@@ -54,7 +55,7 @@ func TestRun(t *testing.T) {
 
 func TestRunDamaged(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out.gif")
-	err := run(filepath.Join(testdata, "phasers.fli"), out, nil)
+	err := run(filepath.Join(testdata, "phasers.fli"), out, nil, nil)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("expected io.ErrUnexpectedEOF, got %v", err)
 	}
@@ -63,7 +64,7 @@ func TestRunDamaged(t *testing.T) {
 
 func TestRunMaxPixels(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out.gif")
-	err := run(filepath.Join(testdata, "ship.flc"), out, &flic.Options{MaxPixels: 1})
+	err := run(filepath.Join(testdata, "ship.flc"), out, &flic.Options{MaxPixels: 1}, nil)
 	if !errors.Is(err, flic.ErrPixelLimit) {
 		t.Errorf("expected ErrPixelLimit, got %v", err)
 	}
@@ -72,9 +73,32 @@ func TestRunMaxPixels(t *testing.T) {
 	}
 }
 
+func TestRunGIFOptions(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.gif")
+	if err := run(filepath.Join(testdata, "ship.flc"), out, nil, &gifopt.Options{LossyMaxWidth: 160}); err != nil {
+		t.Fatal(err)
+	}
+	if g := decodeGIF(t, out); g.Config.Width != 160 || g.Config.Height != 120 {
+		t.Errorf("expected 160x120, got %dx%d", g.Config.Width, g.Config.Height)
+	}
+}
+
+// TestRunTargetSizeTooSmall verifies that no output is written if it can't be made
+// to fit.
+func TestRunTargetSizeTooSmall(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.gif")
+	err := run(filepath.Join(testdata, "alex.flc"), out, nil, &gifopt.Options{LossyTargetSize: 20})
+	if !errors.Is(err, gifopt.ErrTargetSize) {
+		t.Errorf("expected ErrTargetSize, got %v", err)
+	}
+	if _, err := os.Stat(out); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("expected no output, got %v", err)
+	}
+}
+
 func TestRunMissingInput(t *testing.T) {
 	dir := t.TempDir()
-	if err := run(filepath.Join(dir, "none.flc"), filepath.Join(dir, "out.gif"), nil); !errors.Is(err, fs.ErrNotExist) {
+	if err := run(filepath.Join(dir, "none.flc"), filepath.Join(dir, "out.gif"), nil, nil); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("expected fs.ErrNotExist, got %v", err)
 	}
 }
@@ -90,7 +114,7 @@ func TestRunOutputIsInput(t *testing.T) {
 	if err := os.WriteFile(path, want, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(path, path, nil); err == nil {
+	if err := run(path, path, nil, nil); err == nil {
 		t.Error("expected an error")
 	}
 	got, err := os.ReadFile(path)
@@ -119,7 +143,7 @@ func TestRunMinDelay(t *testing.T) {
 	if err := os.WriteFile(in, buf.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(in, out, nil); err != nil {
+	if err := run(in, out, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	g := decodeGIF(t, out)
