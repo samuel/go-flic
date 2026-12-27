@@ -92,7 +92,7 @@ func TestDecoder(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to create output file %q: %s", outPath, err)
 			}
-			if err := gifopt.OptimizeGIF(fo, g, nil); err != nil {
+			if err := gifopt.OptimizeGIF(t.Context(), fo, g, nil); err != nil {
 				t.Fatalf("Failed to optimize GIF to output path %q: %s", outPath, err)
 			}
 			if err := fo.Close(); err != nil {

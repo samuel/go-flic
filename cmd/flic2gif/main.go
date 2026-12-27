@@ -11,6 +11,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -80,7 +81,7 @@ func run(in, out string, opts *flic.Options) error {
 	frames := len(g.Image)
 
 	err = writeFile(out, func(w io.Writer) error {
-		return gifopt.OptimizeGIF(w, g, nil)
+		return gifopt.OptimizeGIF(context.Background(), w, g, nil)
 	})
 	if err != nil {
 		return fmt.Errorf("writing %s: %w", out, err)
