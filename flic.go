@@ -422,7 +422,9 @@ type PostageStampChunk struct {
 	Height uint16
 	Width  uint16
 	Xlate  uint16
-	Chunk  Chunk
+	// Chunk is the image, usually a *DrawChunk or *FLICopyChunk, or a
+	// *PostageStampTableChunk.
+	Chunk Chunk
 }
 
 func (c *PostageStampChunk) ChunkType() ChunkType {
@@ -436,6 +438,17 @@ func (c *PostageStampChunk) String() string {
 func (c *PostageStampChunk) SubChunks() []Chunk {
 	return []Chunk{c.Chunk}
 }
+
+// PostageStampTableChunk is the content of a postage stamp that has no image of
+// its own. The stamp is the first frame scaled down, with each pixel mapped
+// through Table to an index into PostageStampPalette.
+type PostageStampTableChunk struct {
+	Table [256]byte
+}
+
+func (c *PostageStampTableChunk) ChunkType() ChunkType { return ChunkPostageStamp }
+func (c *PostageStampTableChunk) String() string       { return "PostageStampTable" }
+func (c *PostageStampTableChunk) SubChunks() []Chunk   { return nil }
 
 // ReadChunk reads the next top-level chunk. It returns io.EOF at the end of the
 // file. A partially decoded chunk is returned along with its error.
@@ -749,8 +762,11 @@ func decodePostageStampData(data []byte) (*PostageStampChunk, error) {
 	case ChunkFLICopy:
 		c.Chunk, err = decodeFLICopyData(data, int(c.Width), int(c.Height))
 	case ChunkPostageStamp:
-		// A nested postage stamp is a 256 color translation table, which isn't supported.
-		return nil, errors.New("unsupported postage stamp palette remapping")
+		table := &PostageStampTableChunk{}
+		if n := copy(table.Table[:], data); n < len(table.Table) {
+			return nil, errors.Join(fmt.Errorf("postage stamp table has %d bytes but expected %d", n, len(table.Table)), overrunErr)
+		}
+		c.Chunk = table
 	default:
 		if overrunErr != nil {
 			return nil, overrunErr
@@ -854,8 +870,8 @@ func decodeDeltaFLI(data []byte, width, height int) ([]DrawOp, error) {
 	}
 	startLine := int(data[0]) | (int(data[1]) << 8)
 	lineCount := int(data[2]) | (int(data[3]) << 8)
-	if startLine >= height {
-		return nil, fmt.Errorf("delta FLI start line %d greater than image height %d", startLine, height)
+	if lineCount == 0 {
+		return nil, nil
 	}
 	if startLine+lineCount > height {
 		return nil, fmt.Errorf("delta FLI start line %d + line count %d greater than image height %d", startLine, lineCount, height)
@@ -913,7 +929,7 @@ func decodeDeltaFLI(data []byte, width, height int) ([]DrawOp, error) {
 
 // decodeDeltaFLC returns the ops before the first error along with the error.
 func decodeDeltaFLC(data []byte, width, height int) ([]DrawOp, error) {
-	if len(data) <= 2 {
+	if len(data) < 2 {
 		return nil, errors.New("delta flc premature end")
 	}
 	lineCount := int(data[0]) | (int(data[1]) << 8)

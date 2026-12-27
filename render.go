@@ -114,7 +114,9 @@ func dropRingFrame(g *gif.GIF, frames int) {
 	g.Delay = g.Delay[:frames]
 }
 
-// RenderPostageStamp returns a rendered version of a postage stamp chunk.
+// RenderPostageStamp returns a rendered version of a postage stamp chunk. It
+// returns an error for a stamp that holds a *PostageStampTableChunk, since that
+// needs the first frame.
 func RenderPostageStamp(c *PostageStampChunk) (*image.Paletted, error) {
 	// Paletted pixels are 8-bit indices but the six-cube palette only covers 216
 	// entries, so pad it to keep any out-of-cube index in range.
@@ -129,6 +131,8 @@ func RenderPostageStamp(c *PostageStampChunk) (*image.Paletted, error) {
 		ApplyDrawOps(im, sc.Ops)
 	case *FLICopyChunk:
 		ApplyFLICopyChunk(im, sc)
+	case *PostageStampTableChunk:
+		return nil, errors.New("flic: postage stamp has a color table instead of an image")
 	case nil:
 		return nil, errors.New("flic: postage stamp has no subchunk")
 	default:

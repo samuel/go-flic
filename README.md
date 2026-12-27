@@ -113,7 +113,7 @@ g, err := flic.RenderGIF(f, &flic.Options{MaxPixels: 100 << 20})
 
 A FLIC ends with a ring frame that brings the animation back to its first frame. A GIF loops on its own, so `RenderGIF` leaves the ring frame out, but only when the file has one more frame than the header says and that frame matches the first one. Delays are rounded to the nearest centisecond, the GIF unit. Unknown chunks are ignored; use `Decode` or `Chunks` to see them.
 
-For lower-level rendering, the `ApplyDrawChunk`, `ApplyColorChunk`, `ApplyFLICopyChunk`, `ApplyBlackChunk`, and `ApplyDrawOps` helpers apply chunks to an `*image.Paletted`, and `RenderPostageStamp` renders a postage-stamp thumbnail using `PostageStampPalette()`.
+For lower-level rendering, the `ApplyDrawChunk`, `ApplyColorChunk`, `ApplyFLICopyChunk`, `ApplyBlackChunk`, and `ApplyDrawOps` helpers apply chunks to an `*image.Paletted`, and `RenderPostageStamp` renders a postage-stamp thumbnail using `PostageStampPalette()`. A stamp can hold a color table (`*PostageStampTableChunk`) to apply to the first frame instead of an image. `RenderPostageStamp` returns an error for those.
 
 ### Limitations
 

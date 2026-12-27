@@ -785,3 +785,51 @@ func TestPostageStampUnknownOverrun(t *testing.T) {
 		t.Errorf("expected an error other than io.ErrUnexpectedEOF, got %v", err)
 	}
 }
+
+// TestPostageStampTable verifies that a postage stamp holding a color table is
+// decoded and doesn't affect its frame.
+func TestPostageStampTable(t *testing.T) {
+	table := make([]byte, 256)
+	table[255] = 42
+	stamp := append([]byte{1, 0, 1, 0, 0, 0}, chunk(ChunkPostageStamp, table...)...)
+	data := flcFile(t, Header{}, frame(chunk(ChunkPostageStamp, stamp...), fill(1)))
+
+	g, err := RenderGIF(bytes.NewReader(data), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPix(t, g, solid(1))
+
+	f, err := Decode(bytes.NewReader(data), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, ok := f.Chunks[0].SubChunks()[0].(*PostageStampChunk)
+	if !ok {
+		t.Fatalf("expected *PostageStampChunk, got %T", f.Chunks[0].SubChunks()[0])
+	}
+	tc, ok := sc.Chunk.(*PostageStampTableChunk)
+	if !ok {
+		t.Fatalf("expected *PostageStampTableChunk, got %T", sc.Chunk)
+	}
+	if tc.Table[255] != 42 {
+		t.Errorf("last table entry: want 42, got %d", tc.Table[255])
+	}
+	if _, err := RenderPostageStamp(sc); err == nil {
+		t.Error("expected an error rendering a stamp without an image")
+	}
+}
+
+// TestEmptyDelta verifies that delta chunks with no lines leave the image as is.
+func TestEmptyDelta(t *testing.T) {
+	data := flcFile(t, Header{},
+		frame(fill(1)),
+		frame(chunk(ChunkDeltaFLC, 0, 0)),
+		frame(chunk(ChunkDeltaFLI, 2, 0, 0, 0)), // starts at the image height
+	)
+	g, err := RenderGIF(bytes.NewReader(data), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPix(t, g, solid(1), solid(1), solid(1))
+}
