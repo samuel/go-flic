@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"image/gif"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -832,4 +833,30 @@ func TestEmptyDelta(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkPix(t, g, solid(1), solid(1), solid(1))
+}
+
+// TestRenderGIFMaxDelay verifies that delays too long for a GIF are clamped.
+func TestRenderGIFMaxDelay(t *testing.T) {
+	for _, typ := range []uint16{FileTypeFLI, FileTypeFLC} {
+		data := flcFile(t, Header{Type: typ, Speed: math.MaxUint32}, frame(fill(1)), frame(fill(2)))
+		g, err := RenderGIF(bytes.NewReader(data), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, d := range g.Delay {
+			if d != maxGIFDelay {
+				t.Errorf("type %04x frame %d: want %d, got %d", typ, i, maxGIFDelay, d)
+			}
+		}
+	}
+}
+
+// TestRenderGIFMaxPixelsHuge verifies the limit for the largest dimensions, whose
+// pixel count doesn't fit in 32 bits.
+func TestRenderGIFMaxPixelsHuge(t *testing.T) {
+	data := flcFile(t, Header{Width: math.MaxUint16, Height: math.MaxUint16}, frame())
+	g, err := RenderGIF(bytes.NewReader(data), &Options{MaxPixels: 1 << 20})
+	if err == nil || g != nil {
+		t.Errorf("expected an error and no output, got %v", err)
+	}
 }

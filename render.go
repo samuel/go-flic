@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/gif"
 	"io"
+	"math"
 	"slices"
 	"time"
 )
@@ -19,6 +20,9 @@ var (
 	ErrPixelLimit = errors.New("flic: pixel limit exceeded")
 )
 
+// maxGIFDelay is the longest delay a GIF can store, in centiseconds.
+const maxGIFDelay = math.MaxUint16
+
 // RenderGIF renders each frame of a FLIC as a full image. The result can be encoded
 // with gif.EncodeAll, but full frames make a large file, so running it through a GIF
 // optimizer first is worthwhile. Unknown chunks are ignored. On a read error, the
@@ -30,12 +34,16 @@ func RenderGIF(r io.Reader, opts *Options) (*gif.GIF, error) {
 		return nil, err
 	}
 
-	frameDelay := d.Header.FrameDelay()
-	var maxPixels int
+	// GIF delays are in centiseconds.
+	delay := int(min((d.Header.FrameDelay()+5*time.Millisecond)/(10*time.Millisecond), maxGIFDelay))
+	var maxPixels int64
 	if opts != nil {
-		maxPixels = opts.MaxPixels
+		maxPixels = int64(opts.MaxPixels)
 	}
-	framePixels := int(d.Header.Width) * int(d.Header.Height)
+	framePixels := int64(d.Header.Width) * int64(d.Header.Height)
+	if framePixels > math.MaxInt {
+		return nil, fmt.Errorf("flic: a %dx%d frame is too large for this platform", d.Header.Width, d.Header.Height)
+	}
 	if maxPixels > 0 && framePixels > maxPixels {
 		return nil, fmt.Errorf("%w: a %dx%d frame is more than %d pixels",
 			ErrPixelLimit, d.Header.Width, d.Header.Height, maxPixels)
@@ -61,7 +69,7 @@ loop:
 		}
 		switch c := c.(type) {
 		case *FrameChunk:
-			if maxPixels > 0 && (len(g.Image)+1)*framePixels > maxPixels {
+			if maxPixels > 0 && int64(len(g.Image)+1)*framePixels > maxPixels {
 				errs = append(errs, fmt.Errorf("%w: frame %d would bring the total over %d pixels",
 					ErrPixelLimit, len(g.Image)+1, maxPixels))
 				break loop
@@ -82,8 +90,7 @@ loop:
 			copy(im2.Pix, im.Pix)
 			g.Image = append(g.Image, im2)
 			// The per-frame delay override is ignored because it doesn't look reliable.
-			// GIF delays are in centiseconds.
-			g.Delay = append(g.Delay, int((frameDelay+5*time.Millisecond)/(10*time.Millisecond)))
+			g.Delay = append(g.Delay, delay)
 		}
 	}
 	dropRingFrame(g, int(d.Header.Frames))
@@ -124,6 +131,9 @@ func RenderPostageStamp(c *PostageStampChunk) (*image.Paletted, error) {
 	n := copy(pal, PostageStampPalette())
 	for i := n; i < len(pal); i++ {
 		pal[i] = color.NRGBA{A: 255}
+	}
+	if int64(c.Width)*int64(c.Height) > math.MaxInt {
+		return nil, fmt.Errorf("flic: a %dx%d postage stamp is too large for this platform", c.Width, c.Height)
 	}
 	im := image.NewPaletted(image.Rect(0, 0, int(c.Width), int(c.Height)), pal)
 	switch sc := c.Chunk.(type) {

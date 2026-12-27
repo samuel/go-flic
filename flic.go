@@ -184,13 +184,16 @@ type Options struct {
 	// plausible chunk instead of stopping. Each skip is reported as a
 	// *SkippedDataError along with the chunk that follows it. Frames after a skip
 	// may render incorrectly because their deltas apply to the last frame before
-	// the damage, not to whatever frames the damage replaced.
+	// the damage, not to whatever frames the damage replaced. Only frames, and a
+	// prefix chunk at the start, count as plausible, so valid top-level chunks of
+	// other types are skipped and reported too.
 	Resync bool
 
 	// MaxPixels limits the total number of pixels in the frames RenderGIF
 	// returns. Every frame is a full image, so a small file with large dimensions
-	// can otherwise need gigabytes of memory. Zero means no limit. Decode and the
-	// Decoder ignore it.
+	// can otherwise need gigabytes of memory. A ring frame counts toward the limit
+	// even though it's dropped. Zero means no limit. Decode and the Decoder ignore
+	// it.
 	MaxPixels int
 }
 
